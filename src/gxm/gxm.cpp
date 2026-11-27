@@ -879,8 +879,39 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
 
     VertexProgram &vp = *ctx->vertex_program;
     FragmentProgram &fp = *ctx->fragment_program;
-    const GLuint vs = vertex_shader(vp);
-    const GLuint fs = fragment_shader(fp, *ctx);
+    GLuint vs = vertex_shader(vp);
+    GLuint fs = fragment_shader(fp, *ctx);
+    // DCRT_SIMPLE_FS=1|2 / DCRT_SIMPLE_VS=1 (debugging): draw the textured
+    // draws with minimal hand-written shaders, to tell a fault in the
+    // translated shaders apart from one in the draw's data or state.
+    // FS 1 samples unit 0 times the colour; FS 2 outputs the colour only.
+    static const int simple_fs = std::getenv("DCRT_SIMPLE_FS") ? std::atoi(std::getenv("DCRT_SIMPLE_FS")) : 0;
+    static const bool simple_vs = env_flag("DCRT_SIMPLE_VS");
+    if (fp.textures_used.any() && (simple_fs || simple_vs)) {
+        static GLuint sfs[3], svs;
+        if (simple_fs >= 1 && simple_fs <= 2) {
+            if (!sfs[simple_fs])
+                sfs[simple_fs] = compile(GL_FRAGMENT_SHADER, simple_fs == 1
+                    ? "#version 310 es\nprecision highp float;\nlayout(binding = 0) uniform highp sampler2D t;\n"
+                      "layout(location = 1) in vec4 v_Color0;\nlayout(location = 4) in vec4 v_TexCoord0;\n"
+                      "layout(location = 0) out vec4 o;\nvoid main() { o = texture(t, v_TexCoord0.xy) * v_Color0; }\n"
+                    : "#version 310 es\nprecision highp float;\nlayout(location = 1) in vec4 v_Color0;\n"
+                      "layout(location = 0) out vec4 o;\nvoid main() { o = v_Color0; }\n",
+                    "simple fragment");
+            fs = sfs[simple_fs];
+        }
+        if (simple_vs) {
+            if (!svs)
+                svs = compile(GL_VERTEX_SHADER,
+                    "#version 310 es\nlayout(location = 0) in vec4 a0;\nlayout(location = 1) in vec4 a1;\n"
+                    "layout(location = 2) in vec4 a2;\nlayout(location = 1) out vec4 v_Color0;\n"
+                    "layout(location = 4) out vec4 v_TexCoord0;\n"
+                    "void main() { gl_Position = vec4(a0.xy / vec2(480.0, -272.0) + vec2(-1.0, 1.0), 0.0, 1.0);"
+                    " v_Color0 = clamp(a1, 0.0, 1.0); v_TexCoord0 = a2; }\n",
+                    "simple vertex");
+            vs = svs;
+        }
+    }
     if (!vs || !fs)
         return 0;
     const GLuint program = link_program(vs, fs);
@@ -1223,6 +1254,9 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     static const uint32_t skip_vp = std::getenv("DCRT_SKIP_VP") ? std::strtoul(std::getenv("DCRT_SKIP_VP"), nullptr, 16) : 0;
     static const uint32_t skip_fp = std::getenv("DCRT_SKIP_FP") ? std::strtoul(std::getenv("DCRT_SKIP_FP"), nullptr, 16) : 0;
     static const bool skip_never = env_flag("DCRT_SKIP_NEVER");
+    static const uint32_t max_draws = std::getenv("DCRT_MAX_DRAWS") ? std::atoi(std::getenv("DCRT_MAX_DRAWS")) : 0;
+    if (max_draws && g_scene_draws >= max_draws)
+        return 0;
     static const bool skip_all = env_flag("DCRT_SKIP_ALL");
     static const bool skip_tex = env_flag("DCRT_SKIP_TEX");
     if (skip_all || (skip_tex && fp.textures_used.any())
