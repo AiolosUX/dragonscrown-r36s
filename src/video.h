@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
- * Window, presentation and controller input through SDL2 and OpenGL ES 2.
+ * Window, presentation and controller input through SDL2 and OpenGL ES
+ * (3.1 for the GXM renderer, 2.0 as a fallback that only shows frames).
  * SDL2 and the GL library are loaded at run time with dlopen, so the
  * runtime starts (headless) on systems without them, such as the test
  * runner. DCRT_HEADLESS=1 forces headless mode.
@@ -9,9 +10,24 @@
 
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Opens the window on first use. Returns 0 when video is available. */
 int video_init(void);
 int video_active(void);
+
+/* 1 when the GL context is OpenGL ES 3.1, which the GXM renderer needs. */
+int video_gles3(void);
+/* GL entry point lookup (SDL_GL_GetProcAddress); NULL without video. */
+void *video_gl_proc(const char *name);
+/* Makes the GL context current on the calling thread, waiting while
+ * another thread holds it. Nests; 0 on success. Pair with release. */
+int video_gl_acquire(void);
+void video_gl_release(void);
+/* Shows a GL texture holding a picture with row 0 at the top. */
+void video_present_texture(unsigned tex, uint32_t width, uint32_t height);
 
 /* Shows a Vita framebuffer: base points at width x height pixels with
  * pitch pixels per row. Only A8B8G8R8 (format 0) is handled. */
@@ -25,5 +41,9 @@ typedef struct {
     uint8_t lx, ly, rx, ry;
 } VideoPad;
 void video_read_pad(VideoPad *pad);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

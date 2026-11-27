@@ -10,6 +10,7 @@
 
 #include "hle.h"
 #include "video.h"
+#include "gxm/gxm.h"
 
 static int hle_ok(void) { return 0; }
 
@@ -88,8 +89,13 @@ static int hle_sceDisplayWaitVblankStart(void)
 /* SceDisplayFrameBuf: size, base, pitch, pixelformat, width, height. */
 static int hle_sceDisplaySetFrameBuf(const uint32_t *fb, int sync)
 {
-    if (fb && fb[1])
-        video_present((const void *)(uintptr_t)fb[1], fb[2], fb[4], fb[5], fb[3]);
+    if (fb && fb[1]) {
+        const void *base = (const void *)(uintptr_t)fb[1];
+        /* A surface the GXM renderer drew is shown from the GPU; anything
+         * else (frames the game wrote itself) from memory. */
+        if (!gxm_present_surface(base, fb[4], fb[5]))
+            video_present(base, fb[2], fb[4], fb[5], fb[3]);
+    }
     return 0;
 }
 

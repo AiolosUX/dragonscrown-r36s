@@ -1,0 +1,1566 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// GXM on OpenGL ES 3.1. The structure follows Vita3K's SceGxm module and its
+// OpenGL renderer (modules/SceGxm/SceGxm.cpp, renderer/src/gl), reduced to a
+// synchronous renderer: the game's calls update the context state and every
+// sceGxmDraw goes to GL at once, on the game's render thread.
+//
+// The process is 32-bit, so guest pointers are host pointers. Structures
+// the game owns (textures, surfaces) keep their documented 32-bit layout.
+#include "gxm.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <regex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include <gxm/functions.h>
+#include <gxm/types.h>
+#include <shader/usse_program_analyzer.h>
+#include <util/align.h>
+
+#include "gl.h"
+#include "shader/gxp_glsl.h"
+#include "texture.h"
+
+extern "C" {
+#include "hle.h"
+#include "video.h"
+}
+
+using namespace dcgl;
+
+namespace {
+
+// ---- helpers ---------------------------------------------------------------
+
+template <class T>
+T *gptr(uint32_t address) {
+    return reinterpret_cast<T *>(static_cast<uintptr_t>(address));
+}
+
+uint32_t gaddr(const void *p) {
+    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
+}
+
+bool env_flag(const char *name) {
+    const char *v = std::getenv(name);
+    return v && *v && *v != '0';
+}
+
+bool g_trace = env_flag("DCRT_TRACE_GXM");
+
+#define GXM_LOG(...) std::fprintf(stderr, "[dcrt] gxm: " __VA_ARGS__)
+#define GXM_TRACE(...)                                                      \
+    do {                                                                    \
+        if (g_trace)                                                        \
+            GXM_LOG(__VA_ARGS__);                                           \
+    } while (0)
+
+// Error codes as the int the game sees.
+constexpr int ERR_INVALID_VALUE = static_cast<int>(SCE_GXM_ERROR_INVALID_VALUE);
+constexpr int ERR_INVALID_POINTER = static_cast<int>(SCE_GXM_ERROR_INVALID_POINTER);
+constexpr int ERR_NOT_WITHIN_SCENE = static_cast<int>(SCE_GXM_ERROR_NOT_WITHIN_SCENE);
+constexpr int ERR_WITHIN_SCENE = static_cast<int>(SCE_GXM_ERROR_WITHIN_SCENE);
+constexpr int ERR_NULL_PROGRAM = static_cast<int>(SCE_GXM_ERROR_NULL_PROGRAM);
+
+uint16_t half_from_float(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000;
+    const int32_t exp = static_cast<int32_t>((x >> 23) & 0xFF) - 127 + 15;
+    const uint32_t mant = x & 0x7FFFFF;
+    if (((x >> 23) & 0xFF) == 0xFF)
+        return static_cast<uint16_t>(sign | 0x7C00 | (mant ? 0x200 : 0));
+    if (exp <= 0) {
+        if (exp < -10)
+            return static_cast<uint16_t>(sign);
+        const uint32_t m = (mant | 0x800000) >> (1 - exp);
+        return static_cast<uint16_t>(sign | ((m + 0x1000) >> 13));
+    }
+    if (exp >= 31)
+        return static_cast<uint16_t>(sign | 0x7C00);
+    return static_cast<uint16_t>(sign | ((exp << 10) + ((mant + 0x1000) >> 13)));
+}
+
+// ---- game-visible structures ----------------------------------------------
+
+// Same size as the Vita's SceGxmColorSurface; the content is Vita3K's.
+struct ColorSurface {
+    uint32_t flags; // bit 0 disabled, bit 1 downscale, bits 2-3 gamma
+    uint32_t width;
+    uint32_t height;
+    uint32_t strideInPixels;
+    uint32_t data;
+    uint32_t colorFormat;
+    uint32_t surfaceType;
+    uint32_t outputRegisterSize;
+    SceGxmTexture backgroundTex;
+};
+static_assert(sizeof(ColorSurface) == 0x30);
+
+// Vita3K's SceGxmDepthStencilSurface (20 bytes, as on the Vita).
+struct DepthStencilSurface {
+    uint32_t control; // bit 0 enabled, 1 force load, 2 force store, 3-10 stride, 12-31 type/format
+    uint32_t depth_data;
+    uint32_t stencil_data;
+    float background_depth;
+    uint32_t stencil_control; // bits 0-7 stencil value, 8 mask, 9 always set
+
+    bool force_load() const { return (control >> 1) & 1; }
+    uint32_t type_and_format() const { return control >> 12; }
+    void set_stride(uint32_t stride) {
+        control = (control & ~(0xFFu << 3)) | ((((stride >> 5) - 1) & 0xFF) << 3);
+    }
+    void set_type(uint32_t type) {
+        uint32_t tf = type_and_format() & ~0x11u;
+        tf |= ((type >> 12) & 0x11) | 0x100;
+        control = (control & 0xFFF) | (tf << 12);
+    }
+    void set_format(uint32_t format) {
+        uint32_t tf = type_and_format() & ~0x7EEEu;
+        tf |= (format >> 12) & 0x7EEE;
+        control = (control & 0xFFF) | (tf << 12);
+    }
+    bool disabled() const { return (type_and_format() & 0x7EEE) == 0; }
+    uint8_t stencil() const { return stencil_control & 0xFF; }
+};
+static_assert(sizeof(DepthStencilSurface) == 20);
+
+struct RenderTarget {
+    uint32_t width;
+    uint32_t height;
+};
+
+struct Notification {
+    uint32_t address;
+    uint32_t value;
+};
+
+// ---- programs --------------------------------------------------------------
+
+using UniformSizes = ::UniformBufferSizes;
+
+struct UniformLayout {
+    UniformSizes sizes{};
+    UniformSizes offsets{}; // in floats, -1 when unused
+    uint32_t total = 0; // floats
+
+    void init(const SceGxmProgram &program) {
+        shader::usse::get_uniform_buffer_sizes(program, sizes);
+        uint32_t last = 0;
+        for (size_t i = 0; i < sizes.size(); i++) {
+            if (sizes[i]) {
+                offsets[i] = last;
+                last += align(sizes[i], 4u);
+            } else {
+                offsets[i] = static_cast<uint32_t>(-1);
+            }
+        }
+        total = last;
+    }
+};
+
+struct VertexProgram {
+    const SceGxmProgram *program = nullptr;
+    std::vector<SceGxmVertexAttribute> attributes;
+    std::vector<SceGxmVertexStream> streams;
+    shader::usse::AttributeInformationMap attribute_infos;
+    UniformLayout uniforms;
+    gxp::TextureInfo textures_used;
+    GLuint shader = 0;
+    bool failed = false;
+};
+
+struct FragmentProgram {
+    const SceGxmProgram *program = nullptr;
+    bool has_blend = false;
+    SceGxmBlendInfo blend{};
+    UniformLayout uniforms;
+    gxp::TextureInfo textures_used;
+    std::unordered_map<uint64_t, GLuint> shaders; // by colour/texture formats
+};
+
+// ---- context ---------------------------------------------------------------
+
+constexpr size_t UNIFORM_BYTES = 64 * 1024;
+
+struct Context {
+    alignas(16) uint8_t vertex_uniforms[UNIFORM_BYTES];
+    alignas(16) uint8_t fragment_uniforms[UNIFORM_BYTES];
+    const void *vertex_default = nullptr;
+    const void *fragment_default = nullptr;
+
+    VertexProgram *vertex_program = nullptr;
+    FragmentProgram *fragment_program = nullptr;
+    const void *stream_data[SCE_GXM_MAX_VERTEX_STREAMS] = {};
+    SceGxmTexture textures[SCE_GXM_MAX_TEXTURE_UNITS] = {};
+
+    SceGxmCullMode cull_mode = SCE_GXM_CULL_NONE;
+    SceGxmDepthFunc depth_func = SCE_GXM_DEPTH_FUNC_LESS_EQUAL;
+    SceGxmDepthWriteMode depth_write = SCE_GXM_DEPTH_WRITE_ENABLED;
+    SceGxmStencilFunc stencil_func = SCE_GXM_STENCIL_FUNC_ALWAYS;
+    SceGxmStencilOp stencil_fail = SCE_GXM_STENCIL_OP_KEEP;
+    SceGxmStencilOp depth_fail = SCE_GXM_STENCIL_OP_KEEP;
+    SceGxmStencilOp depth_pass = SCE_GXM_STENCIL_OP_KEEP;
+    uint8_t stencil_compare_mask = 0xFF;
+    uint8_t stencil_write_mask = 0xFF;
+    uint8_t stencil_ref = 0;
+
+    SceGxmViewportMode viewport_mode = SCE_GXM_VIEWPORT_ENABLED;
+    float viewport_offset[3] = {};
+    float viewport_scale[3] = {};
+    SceGxmRegionClipMode region_clip_mode = SCE_GXM_REGION_CLIP_NONE;
+    uint32_t clip_min[2] = {};
+    uint32_t clip_max[2] = {};
+
+    bool in_scene = false;
+    bool gl_held = false; // BeginScene took the GL context
+    bool has_color = false;
+    ColorSurface color{};
+    bool has_depth = false;
+    DepthStencilSurface depth{};
+    struct Surface *target = nullptr;
+};
+
+// ---- GL resources ----------------------------------------------------------
+
+bool g_gl_tried, g_gl_ok;
+GLint g_ubo_align = 256;
+uint32_t g_frame;
+bool g_readback = env_flag("DCRT_GXM_READBACK");
+bool g_rehash = !std::getenv("DCRT_TEX_REHASH") || env_flag("DCRT_TEX_REHASH");
+
+struct Ring {
+    GLenum target;
+    size_t size;
+    GLuint buffer = 0;
+    size_t pos = 0;
+
+    Ring(GLenum t, size_t s)
+        : target(t)
+        , size(s) {}
+
+    // Copies data into the buffer; returns its offset. Leaves it bound.
+    size_t push(const void *data, size_t bytes, size_t alignment) {
+        if (!buffer) {
+            glGenBuffers(1, &buffer);
+            glBindBuffer(target, buffer);
+            glBufferData(target, static_cast<GLsizeiptr>(size), nullptr, GL_STREAM_DRAW);
+        } else {
+            glBindBuffer(target, buffer);
+        }
+        pos = align(pos, alignment);
+        if (pos + bytes > size) {
+            while (bytes > size)
+                size *= 2;
+            // Orphan the storage: the driver keeps the old copy for draws
+            // still in flight.
+            glBufferData(target, static_cast<GLsizeiptr>(size), nullptr, GL_STREAM_DRAW);
+            pos = 0;
+        }
+        if (bytes)
+            glBufferSubData(target, static_cast<GLintptr>(pos), static_cast<GLsizeiptr>(bytes), data);
+        const size_t at = pos;
+        pos += bytes;
+        return at;
+    }
+};
+
+Ring g_vertex_ring(GL_ARRAY_BUFFER, 8 << 20);
+Ring g_index_ring(GL_ELEMENT_ARRAY_BUFFER, 2 << 20);
+Ring g_uniform_ring(GL_UNIFORM_BUFFER, 4 << 20);
+
+struct Surface {
+    uint32_t address = 0;
+    uint32_t width = 0, height = 0, stride = 0;
+    uint32_t format = 0;
+    GLuint fbo = 0, texture = 0, depth = 0;
+};
+
+std::unordered_map<uint32_t, Surface> g_surfaces;
+
+GLenum color_internal_format(uint32_t color_format) {
+    switch (gxm::get_base_format(static_cast<SceGxmColorFormat>(color_format))) {
+    case SCE_GXM_COLOR_BASE_FORMAT_U5U6U5:
+        return GL_RGB565;
+    case SCE_GXM_COLOR_BASE_FORMAT_U4U4U4U4:
+        return GL_RGBA4;
+    case SCE_GXM_COLOR_BASE_FORMAT_U1U5U5U5:
+        return GL_RGB5_A1;
+    case SCE_GXM_COLOR_BASE_FORMAT_U2U10U10U10:
+        return GL_RGB10_A2;
+    case SCE_GXM_COLOR_BASE_FORMAT_F16F16F16F16:
+        return GL_RGBA16F;
+    case SCE_GXM_COLOR_BASE_FORMAT_F16F16:
+        return GL_RG16F;
+    case SCE_GXM_COLOR_BASE_FORMAT_F16:
+        return GL_R16F;
+    case SCE_GXM_COLOR_BASE_FORMAT_F32:
+        return GL_R32F;
+    case SCE_GXM_COLOR_BASE_FORMAT_U8:
+        return GL_R8;
+    case SCE_GXM_COLOR_BASE_FORMAT_U8U8:
+        return GL_RG8;
+    default:
+        return GL_RGBA8;
+    }
+}
+
+void delete_surface(Surface &s) {
+    if (s.fbo)
+        glDeleteFramebuffers(1, &s.fbo);
+    if (s.texture)
+        glDeleteTextures(1, &s.texture);
+    if (s.depth)
+        glDeleteRenderbuffers(1, &s.depth);
+    s.fbo = s.texture = s.depth = 0;
+}
+
+Surface *get_surface(uint32_t address, uint32_t width, uint32_t height, uint32_t stride, uint32_t format) {
+    Surface &s = g_surfaces[address];
+    if (s.fbo && s.width == width && s.height == height && s.format == format) {
+        s.stride = stride;
+        return &s;
+    }
+    delete_surface(s);
+    s.address = address;
+    s.width = width;
+    s.height = height;
+    s.stride = stride;
+    s.format = format;
+
+    GLenum internal = color_internal_format(format);
+    glGenTextures(1, &s.texture);
+    glBindTexture(GL_TEXTURE_2D, s.texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+
+    // Sized formats in GLES take a matching format/type pair.
+    auto alloc = [&](GLenum in) {
+        GLenum f = GL_RGBA, t = GL_UNSIGNED_BYTE;
+        switch (in) {
+        case GL_RGB565: f = GL_RGB; t = GL_UNSIGNED_SHORT_5_6_5; break;
+        case GL_RGBA4: t = GL_UNSIGNED_SHORT_4_4_4_4; break;
+        case GL_RGB5_A1: t = GL_UNSIGNED_SHORT_5_5_5_1; break;
+        case GL_RGB10_A2: t = GL_UNSIGNED_INT_2_10_10_10_REV; break;
+        case GL_RGBA16F: t = GL_HALF_FLOAT; break;
+        case GL_RG16F: f = GL_RG; t = GL_HALF_FLOAT; break;
+        case GL_R16F: f = GL_RED; t = GL_HALF_FLOAT; break;
+        case GL_R32F: f = GL_RED; t = GL_FLOAT; break;
+        case GL_R8: f = GL_RED; break;
+        case GL_RG8: f = GL_RG; break;
+        default: break;
+        }
+        glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(in), static_cast<GLsizei>(width),
+            static_cast<GLsizei>(height), 0, f, t, nullptr);
+    };
+    alloc(internal);
+
+    glGenRenderbuffers(1, &s.depth);
+    glBindRenderbuffer(GL_RENDERBUFFER, s.depth);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
+
+    glGenFramebuffers(1, &s.fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, s.fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.texture, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, s.depth);
+    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE && internal != GL_RGBA8) {
+        GXM_LOG("colour format %#x not renderable here (%#x), using RGBA8\n", format, status);
+        glBindTexture(GL_TEXTURE_2D, s.texture);
+        alloc(GL_RGBA8);
+        status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    }
+    if (status != GL_FRAMEBUFFER_COMPLETE)
+        GXM_LOG("framebuffer %ux%u incomplete: %#x\n", width, height, status);
+    GXM_LOG("new colour surface %#x: %ux%u stride %u format %#x\n", address, width, height, stride, format);
+    // Start from black with nothing drawn, as fresh video memory would be.
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    return &s;
+}
+
+// ---- textures --------------------------------------------------------------
+
+struct TextureEntry {
+    GLuint texture = 0;
+    GLenum target = GL_TEXTURE_2D;
+    uint64_t hash = 0;
+    uint32_t size = 0;
+    uint32_t checked_frame = ~0u;
+    bool ok = false;
+};
+
+struct KeyHash {
+    size_t operator()(const std::array<uint32_t, 4> &k) const {
+        uint64_t h = 1469598103934665603ull;
+        for (uint32_t w : k)
+            h = (h ^ w) * 1099511628211ull;
+        return static_cast<size_t>(h);
+    }
+};
+
+std::unordered_map<std::array<uint32_t, 4>, TextureEntry, KeyHash> g_textures;
+
+uint64_t hash_memory(const void *data, size_t size) {
+    const uint8_t *p = static_cast<const uint8_t *>(data);
+    uint32_t a = 0x9E3779B9u, b = 0x85EBCA6Bu;
+    size_t i = 0;
+    for (; i + 8 <= size; i += 8) {
+        uint32_t x, y;
+        std::memcpy(&x, p + i, 4);
+        std::memcpy(&y, p + i + 4, 4);
+        a = (a ^ x) * 0x01000193u;
+        b = (b ^ y) * 0x5BD1E995u;
+        a = (a << 13) | (a >> 19);
+    }
+    for (; i < size; i++)
+        a = (a ^ p[i]) * 0x01000193u;
+    return (static_cast<uint64_t>(a) << 32) | (b ^ static_cast<uint32_t>(size));
+}
+
+// Binds texture unit `unit` to the GL picture of a GXM texture.
+void bind_texture(GLuint unit, const SceGxmTexture &t, const Surface *current_target) {
+    glActiveTexture(GL_TEXTURE0 + unit);
+    const uint32_t address = t.data_addr << 2;
+    const SceGxmTextureFormat format = gxm::get_format(t);
+
+    // A colour surface the game drew earlier: sample the GL picture.
+    auto surface = g_surfaces.find(address);
+    if (surface != g_surfaces.end() && &surface->second != current_target && surface->second.texture) {
+        glBindTexture(GL_TEXTURE_2D, surface->second.texture);
+        dcgxm::apply_sampler_state(t, GL_TEXTURE_2D);
+        dcgxm::apply_swizzle(format, GL_TEXTURE_2D);
+        return;
+    }
+
+    std::array<uint32_t, 4> key;
+    std::memcpy(key.data(), &t, sizeof(key));
+    const bool strided = t.texture_type() == SCE_GXM_TEXTURE_LINEAR_STRIDED;
+    key[0] &= strided ? 0x9FFE0E06u : 0x981E0000u;
+    key[2] &= 0xFFFFFFFCu;
+    key[3] &= 0xF3FFFFFFu;
+
+    TextureEntry &e = g_textures[key];
+    const GLenum target = dcgxm::texture_target(t);
+    bool upload = false;
+    if (!e.texture) {
+        glGenTextures(1, &e.texture);
+        e.target = target;
+        e.size = dcgxm::texture_source_size(t);
+        upload = true;
+    }
+    glBindTexture(e.target, e.texture);
+    if (e.checked_frame != g_frame && (upload || g_rehash)) {
+        e.checked_frame = g_frame;
+        const uint64_t h = hash_memory(gptr<const void>(address), e.size);
+        if (h != e.hash || upload) {
+            e.hash = h;
+            e.ok = dcgxm::upload_texture(t);
+            if (g_trace)
+                GXM_LOG("texture %#x %ux%u format %#x type %#x: %s\n", address, gxm::get_width(t),
+                    gxm::get_height(t), format, t.texture_type(), e.ok ? "uploaded" : "failed");
+        }
+    }
+    dcgxm::apply_sampler_state(t, e.target);
+    dcgxm::apply_swizzle(format, e.target);
+}
+
+// ---- shaders ---------------------------------------------------------------
+
+// Vita3K's shaders read uniforms from shader storage buffers. Panfrost on
+// Mali-G31 may not offer them in vertex shaders, and a uniform block with
+// the same vec4 array has the same layout (std140 == std430 for vec4[]).
+std::string ssbo_to_ubo(const std::string &src) {
+    static const std::regex ssbo(R"(layout\(binding = (\d+), std430\) (restrict )?(readonly )?buffer )");
+    return std::regex_replace(src, ssbo, "layout(binding = $1, std140) uniform ");
+}
+
+GLuint compile(GLenum type, const std::string &src, const char *what) {
+    GLuint s = glCreateShader(type);
+    const char *text = src.c_str();
+    glShaderSource(s, 1, &text, nullptr);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        glGetShaderInfoLog(s, sizeof(log), nullptr, log);
+        GXM_LOG("%s shader did not compile:\n%s\n", what, log);
+        if (env_flag("DCRT_SHADER_DUMP"))
+            std::fprintf(stderr, "%s\n", src.c_str());
+        glDeleteShader(s);
+        return 0;
+    }
+    return s;
+}
+
+std::string translate(const SceGxmProgram *program, const DcShaderHints &hints, const char *what) {
+    char name[64];
+    std::snprintf(name, sizeof(name), "%s_%08x", what, program->binary_guid);
+    char *glsl = dc_gxp_to_glsl(program, name, &hints);
+    if (!glsl) {
+        GXM_LOG("%s could not be translated\n", name);
+        return {};
+    }
+    std::string out = ssbo_to_ubo(glsl);
+    std::free(glsl);
+    if (env_flag("DCRT_SHADER_DUMP"))
+        std::fprintf(stderr, "---- %s\n%s\n", name, out.c_str());
+    return out;
+}
+
+GLuint vertex_shader(VertexProgram &vp) {
+    if (vp.shader || vp.failed)
+        return vp.shader;
+    DcShaderHints hints{};
+    hints.attributes = reinterpret_cast<const DcVertexAttribute *>(vp.attributes.data());
+    hints.attribute_count = static_cast<unsigned>(vp.attributes.size());
+    const std::string src = translate(vp.program, hints, "vert");
+    vp.shader = src.empty() ? 0 : compile(GL_VERTEX_SHADER, src, "vertex");
+    vp.failed = !vp.shader;
+    return vp.shader;
+}
+
+GLuint fragment_shader(FragmentProgram &fp, const Context &ctx) {
+    DcShaderHints hints{};
+    hints.color_format = ctx.has_color ? ctx.color.colorFormat : SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR;
+    uint64_t key = 1469598103934665603ull ^ hints.color_format;
+    for (int i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; i++) {
+        if (fp.textures_used[i]) {
+            hints.fragment_textures[i] = gxm::get_format(ctx.textures[i]);
+            key = (key ^ hints.fragment_textures[i] ^ (static_cast<uint64_t>(i) << 40)) * 1099511628211ull;
+        }
+    }
+    auto it = fp.shaders.find(key);
+    if (it != fp.shaders.end())
+        return it->second;
+    const std::string src = translate(fp.program, hints, "frag");
+    GLuint s = src.empty() ? 0 : compile(GL_FRAGMENT_SHADER, src, "fragment");
+    fp.shaders.emplace(key, s);
+    return s;
+}
+
+std::unordered_map<uint64_t, GLuint> g_programs;
+
+GLuint link_program(GLuint vs, GLuint fs) {
+    const uint64_t key = (static_cast<uint64_t>(vs) << 32) | fs;
+    auto it = g_programs.find(key);
+    if (it != g_programs.end())
+        return it->second;
+    GLuint p = glCreateProgram();
+    glAttachShader(p, vs);
+    glAttachShader(p, fs);
+    glLinkProgram(p);
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        glGetProgramInfoLog(p, sizeof(log), nullptr, log);
+        GXM_LOG("program did not link: %s\n", log);
+        p = 0;
+    }
+    g_programs.emplace(key, p);
+    return p;
+}
+
+// ---- GL state translation (Vita3K renderer/src/gl) ----------------------------
+
+GLenum blend_func(SceGxmBlendFunc f) {
+    switch (f) {
+    case SCE_GXM_BLEND_FUNC_SUBTRACT: return GL_FUNC_SUBTRACT;
+    case SCE_GXM_BLEND_FUNC_REVERSE_SUBTRACT: return GL_FUNC_REVERSE_SUBTRACT;
+    case SCE_GXM_BLEND_FUNC_MIN: return GL_MIN;
+    case SCE_GXM_BLEND_FUNC_MAX: return GL_MAX;
+    default: return GL_FUNC_ADD;
+    }
+}
+
+GLenum blend_factor(SceGxmBlendFactor f) {
+    switch (f) {
+    case SCE_GXM_BLEND_FACTOR_ZERO: return GL_ZERO;
+    case SCE_GXM_BLEND_FACTOR_ONE: return GL_ONE;
+    case SCE_GXM_BLEND_FACTOR_SRC_COLOR: return GL_SRC_COLOR;
+    case SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_COLOR: return GL_ONE_MINUS_SRC_COLOR;
+    case SCE_GXM_BLEND_FACTOR_SRC_ALPHA: return GL_SRC_ALPHA;
+    case SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA: return GL_ONE_MINUS_SRC_ALPHA;
+    case SCE_GXM_BLEND_FACTOR_DST_COLOR: return GL_DST_COLOR;
+    case SCE_GXM_BLEND_FACTOR_ONE_MINUS_DST_COLOR: return GL_ONE_MINUS_DST_COLOR;
+    case SCE_GXM_BLEND_FACTOR_DST_ALPHA: return GL_DST_ALPHA;
+    case SCE_GXM_BLEND_FACTOR_ONE_MINUS_DST_ALPHA: return GL_ONE_MINUS_DST_ALPHA;
+    case SCE_GXM_BLEND_FACTOR_SRC_ALPHA_SATURATE: return GL_SRC_ALPHA_SATURATE;
+    case SCE_GXM_BLEND_FACTOR_DST_ALPHA_SATURATE: return GL_DST_ALPHA; // no GL equivalent
+    default: return GL_ONE;
+    }
+}
+
+// NEVER, LESS, EQUAL, LEQUAL, GREATER, NOTEQUAL, GEQUAL, ALWAYS: GL's order.
+GLenum compare_func(uint32_t index) {
+    return GL_NEVER + (index & 7);
+}
+
+GLenum stencil_op(SceGxmStencilOp op) {
+    static const GLenum ops[] = { GL_KEEP, GL_ZERO, GL_REPLACE, GL_INCR, GL_DECR, GL_INVERT, GL_INCR_WRAP, GL_DECR_WRAP };
+    return ops[op & 7];
+}
+
+GLenum primitive_mode(SceGxmPrimitiveType type) {
+    switch (type) {
+    case SCE_GXM_PRIMITIVE_LINES: return GL_LINES;
+    case SCE_GXM_PRIMITIVE_POINTS: return GL_POINTS;
+    case SCE_GXM_PRIMITIVE_TRIANGLE_STRIP: return GL_TRIANGLE_STRIP;
+    case SCE_GXM_PRIMITIVE_TRIANGLE_FAN: return GL_TRIANGLE_FAN;
+    default: return GL_TRIANGLES;
+    }
+}
+
+GLenum attribute_type(SceGxmAttributeFormat format) {
+    switch (format) {
+    case SCE_GXM_ATTRIBUTE_FORMAT_U8:
+    case SCE_GXM_ATTRIBUTE_FORMAT_U8N: return GL_UNSIGNED_BYTE;
+    case SCE_GXM_ATTRIBUTE_FORMAT_S8:
+    case SCE_GXM_ATTRIBUTE_FORMAT_S8N: return GL_BYTE;
+    case SCE_GXM_ATTRIBUTE_FORMAT_U16:
+    case SCE_GXM_ATTRIBUTE_FORMAT_U16N: return GL_UNSIGNED_SHORT;
+    case SCE_GXM_ATTRIBUTE_FORMAT_S16:
+    case SCE_GXM_ATTRIBUTE_FORMAT_S16N: return GL_SHORT;
+    case SCE_GXM_ATTRIBUTE_FORMAT_F16: return GL_HALF_FLOAT;
+    case SCE_GXM_ATTRIBUTE_FORMAT_F32: return GL_FLOAT;
+    case SCE_GXM_ATTRIBUTE_FORMAT_UNTYPED: return GL_INT;
+    default: return GL_UNSIGNED_BYTE;
+    }
+}
+
+bool attribute_normalized(SceGxmAttributeFormat format) {
+    return format == SCE_GXM_ATTRIBUTE_FORMAT_U8N || format == SCE_GXM_ATTRIBUTE_FORMAT_S8N
+        || format == SCE_GXM_ATTRIBUTE_FORMAT_U16N || format == SCE_GXM_ATTRIBUTE_FORMAT_S16N;
+}
+
+// std140 blocks at bindings 2 and 3 (shader::RenderVertUniformBlock and
+// RenderFragUniformBlock in Vita3K).
+struct RenderVertInfo {
+    float viewport_flip[4];
+    float viewport_flag;
+    float screen_width;
+    float screen_height;
+    float z_offset;
+    float z_scale;
+    float pad[3];
+};
+struct RenderFragInfo {
+    float back_disabled;
+    float front_disabled;
+    float writing_mask;
+    float use_raw_image;
+    float res_multiplier;
+    float is_srgb;
+    float surface_lod;
+    uint32_t surface_mask;
+};
+
+// ---- GL bring-up -------------------------------------------------------------
+
+bool gl_ready() {
+    if (!g_gl_tried) {
+        g_gl_tried = true;
+        if (!video_gles3()) {
+            GXM_LOG("no OpenGL ES 3.1: nothing will be drawn\n");
+        } else if (dcgl::load(video_gl_proc)) {
+            g_gl_ok = true;
+            glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &g_ubo_align);
+            GLint vssbo = 0, maxubo = 0;
+            glGetIntegerv(GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS, &vssbo);
+            glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &maxubo);
+            GXM_LOG("renderer ready (UBO align %d, max UBO %d bytes, vertex SSBOs %d)\n",
+                g_ubo_align, maxubo, vssbo);
+        }
+    }
+    return g_gl_ok;
+}
+
+void (*g_display_cb)(const void *);
+
+// ---- scene and draw ------------------------------------------------------------
+
+void set_default_region_clip_and_viewport(Context *ctx, uint32_t x_max, uint32_t y_max) {
+    ctx->viewport_offset[0] = 0.5f * (1.0f + x_max);
+    ctx->viewport_offset[1] = 0.5f * (1.0f + y_max);
+    ctx->viewport_offset[2] = 0.5f;
+    ctx->viewport_scale[0] = 0.5f * (1.0f + x_max);
+    ctx->viewport_scale[1] = -0.5f * (1.0f + y_max);
+    ctx->viewport_scale[2] = 0.5f;
+    ctx->clip_min[0] = ctx->clip_min[1] = 0;
+    ctx->clip_max[0] = x_max;
+    ctx->clip_max[1] = y_max;
+    ctx->region_clip_mode = SCE_GXM_REGION_CLIP_OUTSIDE;
+}
+
+void write_back(const Surface &s) {
+    if (gxm::get_base_format(static_cast<SceGxmColorFormat>(s.format)) != SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8)
+        return;
+    glBindFramebuffer(GL_FRAMEBUFFER, s.fbo);
+    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glPixelStorei(GL_PACK_ROW_LENGTH, static_cast<GLint>(s.stride));
+    glReadPixels(0, 0, static_cast<GLsizei>(s.width), static_cast<GLsizei>(s.height), GL_RGBA,
+        GL_UNSIGNED_BYTE, gptr<void>(s.address));
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+}
+
+int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format, const void *indices,
+    uint32_t index_count) {
+    if (!ctx || !indices)
+        return ERR_INVALID_POINTER;
+    if (!ctx->in_scene)
+        return ERR_NOT_WITHIN_SCENE;
+    if (!ctx->vertex_program || !ctx->fragment_program)
+        return ERR_NULL_PROGRAM;
+    Surface *target = ctx->target;
+    if (!target || !index_count)
+        return 0;
+
+    VertexProgram &vp = *ctx->vertex_program;
+    FragmentProgram &fp = *ctx->fragment_program;
+    const GLuint vs = vertex_shader(vp);
+    const GLuint fs = fragment_shader(fp, *ctx);
+    if (!vs || !fs)
+        return 0;
+    const GLuint program = link_program(vs, fs);
+    if (!program)
+        return 0;
+    glUseProgram(program);
+
+    // Uniforms: one buffer per stage holding every uniform block, binding 0
+    // (vertex) and 1 (fragment). Only the default block is fed by this game.
+    auto upload_uniforms = [&](const UniformLayout &u, const void *default_buffer, GLuint binding) {
+        if (!u.total)
+            return;
+        static std::vector<uint8_t> staging;
+        staging.assign(u.total * 4, 0);
+        const uint32_t def = SCE_GXM_DEFAULT_UNIFORM_BUFFER_CONTAINER_INDEX;
+        if (default_buffer && u.offsets[def] != static_cast<uint32_t>(-1))
+            std::memcpy(staging.data() + u.offsets[def] * 4, default_buffer, std::min<size_t>(u.sizes[def] * 4, UNIFORM_BYTES));
+        const size_t at = g_uniform_ring.push(staging.data(), staging.size(), static_cast<size_t>(g_ubo_align));
+        glBindBufferRange(GL_UNIFORM_BUFFER, binding, g_uniform_ring.buffer, static_cast<GLintptr>(at),
+            static_cast<GLsizeiptr>(staging.size()));
+    };
+    upload_uniforms(vp.uniforms, ctx->vertex_default, 0);
+    upload_uniforms(fp.uniforms, ctx->fragment_default, 1);
+
+    // Viewport and the per-draw render information.
+    RenderVertInfo vinfo{};
+    vinfo.viewport_flip[0] = vinfo.viewport_flip[2] = vinfo.viewport_flip[3] = 1.0f;
+    vinfo.screen_width = static_cast<float>(ctx->has_color ? ctx->color.width : target->width);
+    vinfo.screen_height = static_cast<float>(ctx->has_color ? ctx->color.height : target->height);
+    if (ctx->viewport_mode == SCE_GXM_VIEWPORT_ENABLED) {
+        const float x_off = ctx->viewport_offset[0], y_off = ctx->viewport_offset[1];
+        const float x_scale = ctx->viewport_scale[0], y_scale = ctx->viewport_scale[1];
+        const float ymin = y_off + y_scale;
+        const float ymax = y_off - y_scale - 1;
+        vinfo.viewport_flip[1] = (ymin < ymax) ? -1.0f : 1.0f;
+        vinfo.viewport_flag = 1.0f;
+        vinfo.z_offset = ctx->viewport_offset[2];
+        vinfo.z_scale = ctx->viewport_scale[2];
+        const float w = std::abs(2 * x_scale), h = std::abs(2 * y_scale);
+        glViewport(static_cast<GLint>(x_off - std::abs(x_scale)), static_cast<GLint>(std::min(ymin, ymax)),
+            static_cast<GLsizei>(w), static_cast<GLsizei>(h));
+    } else {
+        vinfo.viewport_flip[1] = -1.0f;
+        vinfo.viewport_flag = 0.0f;
+        vinfo.z_offset = 0.0f;
+        vinfo.z_scale = 1.0f;
+        const GLsizei h = static_cast<GLsizei>(vinfo.screen_height);
+        glViewport(0, static_cast<GLint>(target->height) - h, static_cast<GLsizei>(vinfo.screen_width), h);
+    }
+    glDepthRangef(0.0f, 1.0f);
+    RenderFragInfo finfo{};
+    finfo.res_multiplier = 1.0f;
+    size_t at = g_uniform_ring.push(&vinfo, sizeof(vinfo), static_cast<size_t>(g_ubo_align));
+    glBindBufferRange(GL_UNIFORM_BUFFER, 2, g_uniform_ring.buffer, static_cast<GLintptr>(at), sizeof(vinfo));
+    at = g_uniform_ring.push(&finfo, sizeof(finfo), static_cast<size_t>(g_ubo_align));
+    glBindBufferRange(GL_UNIFORM_BUFFER, 3, g_uniform_ring.buffer, static_cast<GLintptr>(at), sizeof(finfo));
+
+    // Region clip.
+    switch (ctx->region_clip_mode) {
+    case SCE_GXM_REGION_CLIP_ALL:
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, 0, 0, 0);
+        break;
+    case SCE_GXM_REGION_CLIP_OUTSIDE: {
+        const GLint sx = static_cast<GLint>(ctx->clip_min[0]);
+        const GLint sy = (vinfo.viewport_flip[1] == -1.0f) ? static_cast<GLint>(ctx->clip_min[1])
+                                                           : static_cast<GLint>(target->height - ctx->clip_max[1] - 1);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(sx, sy, static_cast<GLsizei>(ctx->clip_max[0] - ctx->clip_min[0] + 1),
+            static_cast<GLsizei>(ctx->clip_max[1] - ctx->clip_min[1] + 1));
+        break;
+    }
+    default:
+        glDisable(GL_SCISSOR_TEST);
+        break;
+    }
+
+    // Culling (the y flip turns GXM's clockwise into GL's back faces).
+    switch (ctx->cull_mode) {
+    case SCE_GXM_CULL_CCW:
+        glEnable(GL_CULL_FACE);
+        glCullFace(GL_BACK);
+        break;
+    case SCE_GXM_CULL_CW:
+        glEnable(GL_CULL_FACE);
+        glCullFace(GL_FRONT);
+        break;
+    default:
+        glDisable(GL_CULL_FACE);
+        break;
+    }
+
+    // Depth and stencil.
+    if (ctx->has_depth && !ctx->depth.disabled()) {
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(compare_func(ctx->depth_func >> 22));
+        glDepthMask(ctx->depth_write == SCE_GXM_DEPTH_WRITE_ENABLED ? GL_TRUE : GL_FALSE);
+        glEnable(GL_STENCIL_TEST);
+        glStencilOpSeparate(GL_FRONT_AND_BACK, stencil_op(ctx->stencil_fail), stencil_op(ctx->depth_fail),
+            stencil_op(ctx->depth_pass));
+        glStencilFuncSeparate(GL_FRONT_AND_BACK, compare_func(ctx->stencil_func >> 25), ctx->stencil_ref,
+            ctx->stencil_compare_mask);
+        glStencilMaskSeparate(GL_FRONT_AND_BACK, ctx->stencil_write_mask);
+    } else {
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_STENCIL_TEST);
+    }
+
+    // Blending and colour mask come from the fragment program.
+    if (fp.has_blend) {
+        const SceGxmBlendInfo &b = fp.blend;
+        glColorMask((b.colorMask & SCE_GXM_COLOR_MASK_R) != 0, (b.colorMask & SCE_GXM_COLOR_MASK_G) != 0,
+            (b.colorMask & SCE_GXM_COLOR_MASK_B) != 0, (b.colorMask & SCE_GXM_COLOR_MASK_A) != 0);
+        if (b.colorFunc != SCE_GXM_BLEND_FUNC_NONE || b.alphaFunc != SCE_GXM_BLEND_FUNC_NONE) {
+            glEnable(GL_BLEND);
+            glBlendEquationSeparate(blend_func(b.colorFunc), blend_func(b.alphaFunc));
+            glBlendFuncSeparate(blend_factor(b.colorSrc), blend_factor(b.colorDst), blend_factor(b.alphaSrc),
+                blend_factor(b.alphaDst));
+        } else {
+            glDisable(GL_BLEND);
+        }
+    } else {
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDisable(GL_BLEND);
+    }
+
+    // Textures: fragment units 0-15, vertex units 16-31.
+    for (int i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; i++) {
+        if (fp.textures_used[i])
+            bind_texture(static_cast<GLuint>(i), ctx->textures[i], target);
+    }
+
+    // Vertex streams: copy what the indices reach.
+    uint32_t max_index = 0;
+    if (index_format == SCE_GXM_INDEX_FORMAT_U16) {
+        const uint16_t *idx = static_cast<const uint16_t *>(indices);
+        max_index = *std::max_element(idx, idx + index_count);
+    } else {
+        const uint32_t *idx = static_cast<const uint32_t *>(indices);
+        max_index = *std::max_element(idx, idx + index_count);
+    }
+    size_t stream_bytes[SCE_GXM_MAX_VERTEX_STREAMS] = {};
+    for (const SceGxmVertexAttribute &a : vp.attributes) {
+        if (a.streamIndex >= vp.streams.size())
+            continue;
+        const SceGxmVertexStream &stream = vp.streams[a.streamIndex];
+        const size_t attr_size = gxm::attribute_format_size(static_cast<SceGxmAttributeFormat>(a.format)) * a.componentCount;
+        const bool instancing = gxm::is_stream_instancing(static_cast<SceGxmIndexSource>(stream.indexSource));
+        const size_t len = a.offset + (instancing ? 0 : size_t(max_index) * stream.stride) + attr_size;
+        stream_bytes[a.streamIndex] = std::max(stream_bytes[a.streamIndex], len);
+    }
+    size_t stream_offset[SCE_GXM_MAX_VERTEX_STREAMS] = {};
+    for (size_t i = 0; i < SCE_GXM_MAX_VERTEX_STREAMS; i++) {
+        if (stream_bytes[i] && ctx->stream_data[i])
+            stream_offset[i] = g_vertex_ring.push(ctx->stream_data[i], stream_bytes[i], 4);
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, g_vertex_ring.buffer);
+
+    static uint32_t enabled_attribs;
+    uint32_t now_enabled = 0;
+    for (const SceGxmVertexAttribute &a : vp.attributes) {
+        auto info_it = vp.attribute_infos.find(a.regIndex);
+        if (info_it == vp.attribute_infos.end() || a.streamIndex >= vp.streams.size() || !ctx->stream_data[a.streamIndex])
+            continue;
+        const shader::usse::AttributeInformation &info = info_it->second;
+        const SceGxmVertexStream &stream = vp.streams[a.streamIndex];
+        const SceGxmAttributeFormat format = static_cast<SceGxmAttributeFormat>(a.format);
+        GLenum type = attribute_type(format);
+        bool integral = false;
+        uint32_t components = a.componentCount;
+        uint32_t array_size = 1, element_size = 0;
+        if (info.regformat) {
+            components = info.component_count;
+            switch (info.gxm_type) {
+            case SCE_GXM_PARAMETER_TYPE_U8:
+            case SCE_GXM_PARAMETER_TYPE_S8:
+            case SCE_GXM_PARAMETER_TYPE_C10:
+                type = GL_UNSIGNED_BYTE;
+                break;
+            case SCE_GXM_PARAMETER_TYPE_U16:
+            case SCE_GXM_PARAMETER_TYPE_S16:
+            case SCE_GXM_PARAMETER_TYPE_F16:
+                type = GL_UNSIGNED_SHORT;
+                break;
+            default:
+                type = GL_UNSIGNED_INT;
+                break;
+            }
+            integral = true;
+            if (info.gxm_type == SCE_GXM_PARAMETER_TYPE_C10)
+                components = (components * 10 + 7) / 8;
+            if (components > 4) {
+                array_size = (components + 3) / 4;
+                element_size = 4 * gxm::attribute_format_size(format);
+                components = 4;
+            }
+        } else {
+            switch (info.gxm_type) {
+            case SCE_GXM_PARAMETER_TYPE_U8:
+            case SCE_GXM_PARAMETER_TYPE_S8:
+            case SCE_GXM_PARAMETER_TYPE_U16:
+            case SCE_GXM_PARAMETER_TYPE_S16:
+            case SCE_GXM_PARAMETER_TYPE_U32:
+            case SCE_GXM_PARAMETER_TYPE_S32:
+                integral = true;
+                break;
+            default:
+                break;
+            }
+        }
+        for (uint32_t i = 0; i < array_size; i++) {
+            const GLuint location = info.location + i;
+            const void *offset = reinterpret_cast<const void *>(stream_offset[a.streamIndex] + a.offset + i * element_size);
+            if (integral || format == SCE_GXM_ATTRIBUTE_FORMAT_UNTYPED)
+                glVertexAttribIPointer(location, static_cast<GLint>(components), type, stream.stride, offset);
+            else
+                glVertexAttribPointer(location, static_cast<GLint>(components), type,
+                    attribute_normalized(format) ? GL_TRUE : GL_FALSE, stream.stride, offset);
+            glEnableVertexAttribArray(location);
+            if (location < 32)
+                now_enabled |= 1u << location;
+        }
+    }
+    for (GLuint i = 0; i < 32; i++) {
+        if ((enabled_attribs & ~now_enabled) & (1u << i))
+            glDisableVertexAttribArray(i);
+    }
+    enabled_attribs = now_enabled;
+
+    const size_t index_size = index_format == SCE_GXM_INDEX_FORMAT_U16 ? 2 : 4;
+    const size_t index_at = g_index_ring.push(indices, index_size * index_count, index_size);
+    glDrawElements(primitive_mode(prim), static_cast<GLsizei>(index_count),
+        index_size == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, reinterpret_cast<const void *>(index_at));
+
+    if (g_trace) {
+        static uint32_t traced;
+        if (traced++ < 200) {
+            GXM_LOG("draw prim %#x count %u vp %08x fp %08x textures %#lx err %#x\n", prim, index_count,
+                vp.program->binary_guid, fp.program->binary_guid, fp.textures_used.to_ulong(), glGetError());
+        }
+    }
+    return 0;
+}
+
+} // namespace
+
+// ============================================================================
+// Exports. Names match the Vita functions with an hle_ prefix.
+// ============================================================================
+
+extern "C" {
+
+static int hle_sceGxmInitialize(const uint32_t *params) {
+    if (params)
+        g_display_cb = reinterpret_cast<void (*)(const void *)>(static_cast<uintptr_t>(params[2]));
+    video_init();
+    return 0;
+}
+
+static int hle_ok(void) {
+    return 0;
+}
+
+static int hle_sceGxmCreateContext(const void *params, Context **ctx) {
+    if (!ctx)
+        return ERR_INVALID_POINTER;
+    *ctx = new Context();
+    return 0;
+}
+
+static int hle_sceGxmDestroyContext(Context *ctx) {
+    delete ctx;
+    return 0;
+}
+
+static int hle_sceGxmReserveVertexDefaultUniformBuffer(Context *ctx, void **buffer) {
+    if (!ctx || !buffer)
+        return ERR_INVALID_POINTER;
+    const bool none = ctx->vertex_program && !ctx->vertex_program->program->default_uniform_buffer_count;
+    *buffer = none ? nullptr : ctx->vertex_uniforms;
+    ctx->vertex_default = *buffer;
+    return 0;
+}
+
+static int hle_sceGxmReserveFragmentDefaultUniformBuffer(Context *ctx, void **buffer) {
+    if (!ctx || !buffer)
+        return ERR_INVALID_POINTER;
+    const bool none = ctx->fragment_program && !ctx->fragment_program->program->default_uniform_buffer_count;
+    *buffer = none ? nullptr : ctx->fragment_uniforms;
+    ctx->fragment_default = *buffer;
+    return 0;
+}
+
+static int hle_sceGxmCreateRenderTarget(const SceGxmRenderTargetParams *params, RenderTarget **rt) {
+    if (!params || !rt)
+        return ERR_INVALID_POINTER;
+    *rt = new RenderTarget{ params->width, params->height };
+    return 0;
+}
+
+static int hle_sceGxmDestroyRenderTarget(RenderTarget *rt) {
+    delete rt;
+    return 0;
+}
+
+static int hle_sceGxmSyncObjectCreate(void **obj) {
+    *obj = std::calloc(1, 16);
+    return 0;
+}
+
+static int hle_free1(void *p) {
+    std::free(p);
+    return 0;
+}
+
+static int hle_sceGxmShaderPatcherCreate(const void *params, void **sp) {
+    *sp = std::calloc(1, 64);
+    return 0;
+}
+
+// The shader patcher id is the program itself.
+static int hle_sceGxmShaderPatcherRegisterProgram(void *sp, const SceGxmProgram *prog, const void **id) {
+    if (!prog || !id)
+        return ERR_INVALID_POINTER;
+    *id = prog;
+    return 0;
+}
+
+static const void *hle_sceGxmShaderPatcherGetProgramFromId(const void *id) {
+    return id;
+}
+
+static int hle_sceGxmShaderPatcherCreateVertexProgram(void *sp, const SceGxmProgram *program,
+    const SceGxmVertexAttribute *attributes, uint32_t attribute_count, const SceGxmVertexStream *streams,
+    uint32_t stream_count, VertexProgram **out) {
+    if (!program || !out)
+        return ERR_INVALID_POINTER;
+    auto *vp = new VertexProgram();
+    vp->program = program;
+    if (attributes)
+        vp->attributes.assign(attributes, attributes + attribute_count);
+    if (streams)
+        vp->streams.assign(streams, streams + stream_count);
+    vp->uniforms.init(*program);
+    shader::usse::get_attribute_informations(*program, vp->attribute_infos);
+    if (vp->attribute_infos.empty() && program->primary_reg_count != 0) {
+        for (size_t i = 0; i < vp->attributes.size(); i++)
+            vp->attribute_infos.emplace(vp->attributes[i].regIndex,
+                shader::usse::AttributeInformation(static_cast<uint16_t>(i), SCE_GXM_PARAMETER_TYPE_F32, 1, false, false, false));
+    }
+    vp->textures_used = gxp::get_textures_used(*program);
+    *out = vp;
+    return 0;
+}
+
+static int hle_sceGxmShaderPatcherCreateFragmentProgram(void *sp, const SceGxmProgram *program,
+    uint32_t output_format, uint32_t multisample, const SceGxmBlendInfo *blend, const SceGxmProgram *vertex_program,
+    FragmentProgram **out) {
+    if (!program || !out)
+        return ERR_INVALID_POINTER;
+    auto *fp = new FragmentProgram();
+    fp->program = program;
+    if (blend) {
+        fp->has_blend = true;
+        fp->blend = *blend;
+    }
+    fp->uniforms.init(*program);
+    fp->textures_used = gxp::get_textures_used(*program);
+    *out = fp;
+    return 0;
+}
+
+static int hle_sceGxmShaderPatcherReleaseVertexProgram(void *sp, VertexProgram *vp) {
+    // GL objects are kept: the same program is usually created again.
+    delete vp;
+    return 0;
+}
+
+static int hle_sceGxmShaderPatcherReleaseFragmentProgram(void *sp, FragmentProgram *fp) {
+    delete fp;
+    return 0;
+}
+
+static uint32_t hle_sceGxmProgramGetParameterCount(const SceGxmProgram *prog) {
+    return prog ? prog->parameter_count : 0;
+}
+
+static const SceGxmProgramParameter *hle_sceGxmProgramGetParameter(const SceGxmProgram *prog, uint32_t index) {
+    if (!prog || index >= prog->parameter_count)
+        return nullptr;
+    return &prog->program_parameters()[index];
+}
+
+static uint32_t hle_sceGxmProgramParameterGetResourceIndex(const SceGxmProgramParameter *param) {
+    return param ? param->resource_index : 0;
+}
+
+// Vita3K sceGxmSetUniformDataF.
+static int hle_sceGxmSetUniformDataF(void *buffer, const SceGxmProgramParameter *parameter, uint32_t component_offset,
+    uint32_t component_count, const float *source_data) {
+    if (!buffer || !parameter || !source_data)
+        return ERR_INVALID_POINTER;
+    if (parameter->category != SCE_GXM_PARAMETER_CATEGORY_UNIFORM)
+        return ERR_INVALID_VALUE;
+
+    int comp_size = gxp::get_parameter_type_size(static_cast<SceGxmParameterType>(parameter->type));
+    const uint8_t *source = reinterpret_cast<const uint8_t *>(source_data);
+    std::vector<uint8_t> converted;
+    bool is_float = false;
+    auto convert = [&](auto sample) {
+        using T = decltype(sample);
+        converted.resize(component_count * sizeof(T));
+        for (uint32_t i = 0; i < component_count; i++) {
+            const T v = static_cast<T>(source_data[i]);
+            std::memcpy(&converted[i * sizeof(T)], &v, sizeof(T));
+        }
+        source = converted.data();
+    };
+    switch (parameter->type) {
+    case SCE_GXM_PARAMETER_TYPE_S8: convert(int8_t()); break;
+    case SCE_GXM_PARAMETER_TYPE_U8: convert(uint8_t()); break;
+    case SCE_GXM_PARAMETER_TYPE_U16: convert(uint16_t()); break;
+    case SCE_GXM_PARAMETER_TYPE_S16: convert(int16_t()); break;
+    case SCE_GXM_PARAMETER_TYPE_U32: convert(uint32_t()); break;
+    case SCE_GXM_PARAMETER_TYPE_S32: convert(int32_t()); break;
+    case SCE_GXM_PARAMETER_TYPE_F16:
+        converted.resize(((component_count + 7) / 8) * 8 * 2);
+        for (uint32_t i = 0; i < component_count; i++) {
+            const uint16_t h = half_from_float(source_data[i]);
+            std::memcpy(&converted[i * 2], &h, 2);
+        }
+        source = converted.data();
+        is_float = true;
+        break;
+    case SCE_GXM_PARAMETER_TYPE_F32:
+        is_float = true;
+        break;
+    default:
+        return ERR_INVALID_VALUE;
+    }
+
+    uint8_t *base = static_cast<uint8_t *>(buffer) + parameter->resource_index * sizeof(float);
+    if (parameter->array_size == 1 || parameter->component_count == 1) {
+        if (parameter->component_count == 1)
+            comp_size = 4; // scalars and scalar arrays take 32 bits each
+        std::memcpy(base + component_offset * comp_size, source, component_count * comp_size);
+    } else {
+        const int size = parameter->component_count * comp_size;
+        int align_bytes = 0;
+        if (is_float) {
+            if (size & 7)
+                align_bytes = 8 - (size & 7);
+        } else if (size & 3) {
+            align_bytes = 4 - (size & 3);
+        }
+        const int vec_to_start = component_offset / parameter->component_count;
+        const int cursor = component_offset % parameter->component_count;
+        uint8_t *dest = base + vec_to_start * (size + align_bytes) + cursor * comp_size;
+        int remain_in_elem = parameter->component_count - cursor;
+        int left = static_cast<int>(component_count);
+        while (left > 0) {
+            const int n = std::min(remain_in_elem, left);
+            std::memcpy(dest, source, n * comp_size);
+            dest += comp_size * remain_in_elem + align_bytes;
+            source += n * comp_size;
+            left -= n;
+            remain_in_elem = std::min<int>(4, parameter->component_count);
+        }
+    }
+    return 0;
+}
+
+// ---- textures --------------------------------------------------------------
+
+static int texture_init(SceGxmTexture *texture, const void *data, uint32_t tex_format, uint32_t width, uint32_t height,
+    uint32_t mip_count, uint32_t texture_type) {
+    if (!texture)
+        return ERR_INVALID_POINTER;
+    if (width > 4096 || height > 4096 || mip_count > 13)
+        return ERR_INVALID_VALUE;
+    std::memset(texture, 0, sizeof(*texture));
+    texture->mip_count = std::min<uint32_t>(15, mip_count - 1);
+    texture->format0 = (tex_format & 0x80000000) >> 31;
+    texture->lod_bias = 31;
+    if (texture_type == SCE_GXM_TEXTURE_SWIZZLED || texture_type == SCE_GXM_TEXTURE_CUBE) {
+        texture->height_base2 = std::bit_width(height) - 1;
+        texture->width_base2 = std::bit_width(width) - 1;
+    } else {
+        texture->height = height - 1;
+        texture->width = width - 1;
+    }
+    texture->uaddr_mode = texture->vaddr_mode = SCE_GXM_TEXTURE_ADDR_CLAMP;
+    texture->base_format = (tex_format & 0x1F000000) >> 24;
+    texture->type = texture_type >> 29;
+    texture->data_addr = gaddr(data) >> 2;
+    texture->swizzle_format = (tex_format & 0x7000) >> 12;
+    texture->normalize_mode = 1;
+    texture->min_filter = SCE_GXM_TEXTURE_FILTER_POINT;
+    texture->mag_filter = SCE_GXM_TEXTURE_FILTER_POINT;
+    return 0;
+}
+
+#define TEXTURE_INIT(name, type)                                                                         \
+    static int hle_##name(SceGxmTexture *t, const void *d, uint32_t f, uint32_t w, uint32_t h, uint32_t m) { \
+        return texture_init(t, d, f, w, h, m, type);                                                     \
+    }
+TEXTURE_INIT(sceGxmTextureInitLinear, SCE_GXM_TEXTURE_LINEAR)
+TEXTURE_INIT(sceGxmTextureInitSwizzled, SCE_GXM_TEXTURE_SWIZZLED)
+TEXTURE_INIT(sceGxmTextureInitSwizzledArbitrary, SCE_GXM_TEXTURE_SWIZZLED_ARBITRARY)
+TEXTURE_INIT(sceGxmTextureInitCube, SCE_GXM_TEXTURE_CUBE)
+TEXTURE_INIT(sceGxmTextureInitCubeArbitrary, SCE_GXM_TEXTURE_CUBE_ARBITRARY)
+TEXTURE_INIT(sceGxmTextureInitTiled, SCE_GXM_TEXTURE_TILED)
+
+static uint32_t hle_sceGxmTextureGetFormat(const SceGxmTexture *t) {
+    return gxm::get_format(*t);
+}
+static uint32_t hle_sceGxmTextureGetWidth(const SceGxmTexture *t) {
+    return gxm::get_width(*t);
+}
+static uint32_t hle_sceGxmTextureGetHeight(const SceGxmTexture *t) {
+    return gxm::get_height(*t);
+}
+static int hle_sceGxmTextureSetMagFilter(SceGxmTexture *t, uint32_t f) {
+    t->mag_filter = f;
+    return 0;
+}
+static int hle_sceGxmTextureSetMinFilter(SceGxmTexture *t, uint32_t f) {
+    t->min_filter = f;
+    return 0;
+}
+static int hle_sceGxmTextureSetMipFilter(SceGxmTexture *t, uint32_t f) {
+    t->mip_filter = f != 0;
+    return 0;
+}
+static int hle_sceGxmTextureSetMipmapCount(SceGxmTexture *t, uint32_t count) {
+    if (count > 13)
+        return ERR_INVALID_VALUE;
+    t->mip_count = std::min<uint32_t>(15, count - 1);
+    return 0;
+}
+static int hle_sceGxmTextureSetPalette(SceGxmTexture *t, const void *palette) {
+    t->palette_addr = gaddr(palette) >> 6;
+    return 0;
+}
+static int hle_sceGxmTextureSetUAddrMode(SceGxmTexture *t, uint32_t mode) {
+    t->uaddr_mode = mode;
+    return 0;
+}
+static int hle_sceGxmTextureSetVAddrMode(SceGxmTexture *t, uint32_t mode) {
+    t->vaddr_mode = mode;
+    return 0;
+}
+
+// ---- surfaces --------------------------------------------------------------
+
+static int hle_sceGxmColorSurfaceInit(ColorSurface *surface, uint32_t color_format, uint32_t surface_type,
+    uint32_t scale_mode, uint32_t output_register_size, uint32_t width, uint32_t height, uint32_t stride,
+    void *data) {
+    if (!surface)
+        return ERR_INVALID_POINTER;
+    if (width == 0 || width > 4096 || height == 0 || height > 4096 || stride < width)
+        return ERR_INVALID_VALUE;
+    std::memset(surface, 0, sizeof(*surface));
+    surface->flags = (scale_mode == SCE_GXM_COLOR_SURFACE_SCALE_MSAA_DOWNSCALE) ? 2 : 0;
+    surface->width = width;
+    surface->height = height;
+    surface->strideInPixels = stride;
+    surface->data = gaddr(data);
+    surface->colorFormat = color_format;
+    surface->surfaceType = surface_type;
+    surface->outputRegisterSize = output_register_size;
+    return 0;
+}
+
+static int hle_sceGxmDepthStencilSurfaceInit(DepthStencilSurface *surface, uint32_t format, uint32_t type,
+    uint32_t stride, void *depth_data, void *stencil_data) {
+    if (!surface)
+        return ERR_INVALID_POINTER;
+    if (stride == 0 || stride % 32)
+        return ERR_INVALID_VALUE;
+    std::memset(surface, 0, sizeof(*surface));
+    surface->control = 1;
+    surface->set_stride(stride);
+    surface->set_type(type);
+    surface->set_format(format);
+    surface->depth_data = gaddr(depth_data);
+    surface->stencil_data = gaddr(stencil_data);
+    surface->background_depth = 1.0f;
+    surface->stencil_control = (1u << 8) | (1u << 9);
+    return 0;
+}
+
+// ---- scenes ----------------------------------------------------------------
+
+static int hle_sceGxmBeginScene(Context *ctx, uint32_t flags, const RenderTarget *rt, const SceGxmValidRegion *valid,
+    void *vertex_sync, void *fragment_sync, const ColorSurface *color, const DepthStencilSurface *depth) {
+    if (!ctx || !rt)
+        return ERR_INVALID_POINTER;
+    if (ctx->in_scene)
+        return ERR_WITHIN_SCENE;
+    ctx->in_scene = true;
+    ctx->has_color = color != nullptr;
+    if (color)
+        ctx->color = *color;
+    ctx->has_depth = depth != nullptr;
+    if (depth)
+        ctx->depth = *depth;
+    const uint32_t x_max = valid ? valid->xMax : rt->width - 1;
+    const uint32_t y_max = valid ? valid->yMax : rt->height - 1;
+    set_default_region_clip_and_viewport(ctx, x_max, y_max);
+
+    ctx->target = nullptr;
+    if (!video_active() || video_gl_acquire())
+        return 0;
+    ctx->gl_held = true;
+    if (!gl_ready())
+        return 0;
+    if (color) {
+        ctx->target = get_surface(color->data, color->width, color->height, color->strideInPixels, color->colorFormat);
+    } else {
+        // Depth-only scene: draw into a stand-in keyed by the depth buffer.
+        const uint32_t key = depth ? (depth->depth_data | 1) : 1;
+        ctx->target = get_surface(key, rt->width, rt->height, rt->width, SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, ctx->target->fbo);
+    // A fresh depth/stencil buffer each scene unless the game asks to load it.
+    if (!depth || !depth->force_load()) {
+        glDisable(GL_SCISSOR_TEST);
+        glDepthMask(GL_TRUE);
+        glStencilMaskSeparate(GL_FRONT_AND_BACK, 0xFF);
+        glClearDepthf(depth ? depth->background_depth : 1.0f);
+        glClearStencil(depth ? depth->stencil() : 0);
+        glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    }
+    GXM_TRACE("begin scene %#x %ux%u\n", color ? color->data : 0, rt->width, rt->height);
+    return 0;
+}
+
+static int hle_sceGxmEndScene(Context *ctx, const Notification *vertex_notify, const Notification *fragment_notify) {
+    if (!ctx)
+        return ERR_INVALID_POINTER;
+    if (!ctx->in_scene)
+        return ERR_NOT_WITHIN_SCENE;
+    ctx->in_scene = false;
+    if (ctx->target && g_readback)
+        write_back(*ctx->target);
+    if (ctx->gl_held)
+        video_gl_release();
+    ctx->gl_held = false;
+    ctx->target = nullptr;
+    // Work is complete when the call returns, so notifications fire now.
+    if (vertex_notify && vertex_notify->address)
+        *gptr<volatile uint32_t>(vertex_notify->address) = vertex_notify->value;
+    if (fragment_notify && fragment_notify->address)
+        *gptr<volatile uint32_t>(fragment_notify->address) = fragment_notify->value;
+    return 0;
+}
+
+static int hle_sceGxmDraw(Context *ctx, uint32_t prim, uint32_t index_format, const void *indices, uint32_t count) {
+    if (ctx && ctx->in_scene && !ctx->target)
+        return 0; // no renderer: accept and drop
+    return draw(ctx, static_cast<SceGxmPrimitiveType>(prim), static_cast<SceGxmIndexFormat>(index_format), indices,
+        count);
+}
+
+// ---- state -----------------------------------------------------------------
+
+static void hle_sceGxmSetVertexProgram(Context *ctx, VertexProgram *vp) {
+    ctx->vertex_program = vp;
+}
+static void hle_sceGxmSetFragmentProgram(Context *ctx, FragmentProgram *fp) {
+    ctx->fragment_program = fp;
+}
+static int hle_sceGxmSetVertexStream(Context *ctx, uint32_t index, const void *data) {
+    if (!ctx || !data)
+        return ERR_INVALID_POINTER;
+    if (index >= SCE_GXM_MAX_VERTEX_STREAMS)
+        return ERR_INVALID_VALUE;
+    ctx->stream_data[index] = data;
+    return 0;
+}
+static int hle_sceGxmSetFragmentTexture(Context *ctx, uint32_t index, const SceGxmTexture *texture) {
+    if (!ctx || !texture)
+        return ERR_INVALID_POINTER;
+    if (index >= SCE_GXM_MAX_TEXTURE_UNITS)
+        return ERR_INVALID_VALUE;
+    ctx->textures[index] = *texture;
+    return 0;
+}
+static void hle_sceGxmSetCullMode(Context *ctx, uint32_t mode) {
+    ctx->cull_mode = static_cast<SceGxmCullMode>(mode);
+}
+static void hle_sceGxmSetFrontDepthFunc(Context *ctx, uint32_t func) {
+    ctx->depth_func = static_cast<SceGxmDepthFunc>(func);
+}
+static void hle_sceGxmSetFrontDepthWriteEnable(Context *ctx, uint32_t mode) {
+    ctx->depth_write = static_cast<SceGxmDepthWriteMode>(mode);
+}
+static void hle_sceGxmSetFrontStencilFunc(Context *ctx, uint32_t func, uint32_t stencil_fail, uint32_t depth_fail,
+    uint32_t depth_pass, uint8_t compare_mask, uint8_t write_mask) {
+    ctx->stencil_func = static_cast<SceGxmStencilFunc>(func);
+    ctx->stencil_fail = static_cast<SceGxmStencilOp>(stencil_fail);
+    ctx->depth_fail = static_cast<SceGxmStencilOp>(depth_fail);
+    ctx->depth_pass = static_cast<SceGxmStencilOp>(depth_pass);
+    ctx->stencil_compare_mask = compare_mask;
+    ctx->stencil_write_mask = write_mask;
+}
+static void hle_sceGxmSetFrontStencilRef(Context *ctx, uint32_t ref) {
+    ctx->stencil_ref = static_cast<uint8_t>(ref);
+}
+static void hle_sceGxmSetViewport(Context *ctx, float x_offset, float x_scale, float y_offset, float y_scale,
+    float z_offset, float z_scale) {
+    ctx->viewport_offset[0] = x_offset;
+    ctx->viewport_offset[1] = y_offset;
+    ctx->viewport_offset[2] = z_offset;
+    ctx->viewport_scale[0] = x_scale;
+    ctx->viewport_scale[1] = y_scale;
+    ctx->viewport_scale[2] = z_scale;
+}
+static void hle_sceGxmSetViewportEnable(Context *ctx, uint32_t mode) {
+    ctx->viewport_mode = static_cast<SceGxmViewportMode>(mode);
+}
+// Polygon modes and line width have no GLES equivalent that matters here.
+static void hle_ignore_state(Context *, uint32_t) {}
+
+// ---- display ---------------------------------------------------------------
+
+// The swap callback runs on the display queue thread on the Vita once the
+// GPU is done. Drawing is already finished when this is called.
+static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, const void *data) {
+    g_frame++;
+    if (g_display_cb)
+        g_display_cb(data);
+    return 0;
+}
+
+int gxm_present_surface(const void *base, uint32_t width, uint32_t height) {
+    if (!g_gl_ok)
+        return 0;
+    auto it = g_surfaces.find(gaddr(base));
+    if (it == g_surfaces.end() || !it->second.texture)
+        return 0;
+    video_present_texture(it->second.texture, std::min(width, it->second.width), std::min(height, it->second.height));
+    return 1;
+}
+
+int gxm_read_surface(const void *base) {
+    if (!g_gl_ok)
+        return 0;
+    auto it = g_surfaces.find(gaddr(base));
+    if (it == g_surfaces.end() || video_gl_acquire())
+        return 0;
+    write_back(it->second);
+    video_gl_release();
+    return 1;
+}
+
+const HleNamed hle_gxm_table[] = {
+    HLE("SceGxm", sceGxmInitialize),
+    HLE_AS("SceGxm", "sceGxmTerminate", hle_ok),
+    HLE_AS("SceGxm", "sceGxmMapMemory", hle_ok),
+    HLE_AS("SceGxm", "sceGxmUnmapMemory", hle_ok),
+    HLE_AS("SceGxm", "sceGxmMapVertexUsseMemory", hle_ok),
+    HLE_AS("SceGxm", "sceGxmUnmapVertexUsseMemory", hle_ok),
+    HLE_AS("SceGxm", "sceGxmMapFragmentUsseMemory", hle_ok),
+    HLE_AS("SceGxm", "sceGxmUnmapFragmentUsseMemory", hle_ok),
+    HLE("SceGxm", sceGxmCreateContext),
+    HLE("SceGxm", sceGxmDestroyContext),
+    HLE("SceGxm", sceGxmReserveVertexDefaultUniformBuffer),
+    HLE("SceGxm", sceGxmReserveFragmentDefaultUniformBuffer),
+    HLE("SceGxm", sceGxmCreateRenderTarget),
+    HLE("SceGxm", sceGxmDestroyRenderTarget),
+    HLE("SceGxm", sceGxmSyncObjectCreate),
+    HLE_AS("SceGxm", "sceGxmSyncObjectDestroy", hle_free1),
+    HLE("SceGxm", sceGxmShaderPatcherCreate),
+    HLE_AS("SceGxm", "sceGxmShaderPatcherDestroy", hle_free1),
+    HLE("SceGxm", sceGxmShaderPatcherRegisterProgram),
+    HLE_AS("SceGxm", "sceGxmShaderPatcherUnregisterProgram", hle_ok),
+    HLE("SceGxm", sceGxmShaderPatcherGetProgramFromId),
+    HLE("SceGxm", sceGxmShaderPatcherCreateVertexProgram),
+    HLE("SceGxm", sceGxmShaderPatcherCreateFragmentProgram),
+    HLE("SceGxm", sceGxmShaderPatcherReleaseVertexProgram),
+    HLE("SceGxm", sceGxmShaderPatcherReleaseFragmentProgram),
+    HLE("SceGxm", sceGxmProgramGetParameterCount),
+    HLE("SceGxm", sceGxmProgramGetParameter),
+    HLE("SceGxm", sceGxmProgramParameterGetResourceIndex),
+    HLE("SceGxm", sceGxmSetUniformDataF),
+    HLE("SceGxm", sceGxmTextureInitLinear),
+    HLE("SceGxm", sceGxmTextureInitSwizzled),
+    HLE("SceGxm", sceGxmTextureInitSwizzledArbitrary),
+    HLE("SceGxm", sceGxmTextureInitCube),
+    HLE("SceGxm", sceGxmTextureInitCubeArbitrary),
+    HLE("SceGxm", sceGxmTextureInitTiled),
+    HLE("SceGxm", sceGxmTextureGetFormat),
+    HLE("SceGxm", sceGxmTextureGetWidth),
+    HLE("SceGxm", sceGxmTextureGetHeight),
+    HLE("SceGxm", sceGxmTextureSetMagFilter),
+    HLE("SceGxm", sceGxmTextureSetMinFilter),
+    HLE("SceGxm", sceGxmTextureSetMipFilter),
+    HLE("SceGxm", sceGxmTextureSetMipmapCount),
+    HLE("SceGxm", sceGxmTextureSetPalette),
+    HLE("SceGxm", sceGxmTextureSetUAddrMode),
+    HLE("SceGxm", sceGxmTextureSetVAddrMode),
+    HLE("SceGxm", sceGxmColorSurfaceInit),
+    HLE("SceGxm", sceGxmDepthStencilSurfaceInit),
+    HLE("SceGxm", sceGxmBeginScene),
+    HLE("SceGxm", sceGxmEndScene),
+    HLE("SceGxm", sceGxmDraw),
+    HLE("SceGxm", sceGxmSetVertexProgram),
+    HLE("SceGxm", sceGxmSetFragmentProgram),
+    HLE("SceGxm", sceGxmSetVertexStream),
+    HLE("SceGxm", sceGxmSetFragmentTexture),
+    HLE("SceGxm", sceGxmSetCullMode),
+    HLE("SceGxm", sceGxmSetFrontDepthFunc),
+    HLE("SceGxm", sceGxmSetFrontDepthWriteEnable),
+    HLE("SceGxm", sceGxmSetFrontStencilFunc),
+    HLE("SceGxm", sceGxmSetFrontStencilRef),
+    HLE("SceGxm", sceGxmSetViewport),
+    HLE("SceGxm", sceGxmSetViewportEnable),
+    HLE_AS("SceGxm", "sceGxmSetFrontPolygonMode", hle_ignore_state),
+    HLE_AS("SceGxm", "sceGxmSetBackPolygonMode", hle_ignore_state),
+    HLE_AS("SceGxm", "sceGxmSetFrontPointLineWidth", hle_ignore_state),
+    HLE("SceGxm", sceGxmDisplayQueueAddEntry),
+    HLE_AS("SceGxm", "sceGxmDisplayQueueFinish", hle_ok),
+    HLE_AS("SceGxm", "sceGxmFinish", hle_ok),
+    HLE_AS("SceGxm", "sceGxmPadHeartbeat", hle_ok),
+};
+const unsigned hle_gxm_count = sizeof(hle_gxm_table) / sizeof(hle_gxm_table[0]);
+
+} // extern "C"

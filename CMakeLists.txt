@@ -24,7 +24,7 @@ target_link_libraries(vita-inspect PRIVATE vitaelf)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|armv7.*|armhf)$")
   add_executable(dcrt src/main.c src/loader.c src/hle.c src/hle_kernel.c
                       src/hle_libc.c src/hle_io.c src/hle_misc.c
-                     src/hle_ngs.c src/hle_gxm.c src/hle_net.c src/video.c
+                     src/hle_ngs.c src/hle_net.c src/video.c
                      src/thunk.S)
   target_compile_options(dcrt PRIVATE -marm)
   find_package(Threads REQUIRED)
@@ -33,9 +33,20 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|armv7.*|armhf)$")
   find_path(SDL2_INCLUDE_DIR SDL.h PATH_SUFFIXES SDL2 REQUIRED)
   find_path(GLES2_INCLUDE_DIR GLES2/gl2.h REQUIRED)
   target_include_directories(dcrt PRIVATE ${SDL2_INCLUDE_DIR} ${GLES2_INCLUDE_DIR})
-  target_link_libraries(dcrt PRIVATE vitaelf Threads::Threads m ${CMAKE_DL_LIBS})
+  target_link_libraries(dcrt PRIVATE vitaelf gxm_gl Threads::Threads m ${CMAKE_DL_LIBS})
+  set_target_properties(dcrt PROPERTIES LINKER_LANGUAGE CXX)
 else()
   message(STATUS "Not an armhf target: building vita-inspect only")
+  # Desktop test of the GXM renderer against a software OpenGL ES 3.1.
+  option(DCRT_GXM_TEST "Build the desktop GXM renderer test (needs SDL2 headers)" OFF)
+  if(DCRT_GXM_TEST AND TARGET gxm_gl)
+    find_package(Threads REQUIRED)
+    find_path(SDL2_INCLUDE_DIR SDL.h PATH_SUFFIXES SDL2 REQUIRED)
+    add_executable(gxm_test tests/gxm_test.cpp src/video.c)
+    set_target_properties(gxm_test PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
+    target_include_directories(gxm_test PRIVATE src ${SDL2_INCLUDE_DIR})
+    target_link_libraries(gxm_test PRIVATE gxm_gl Threads::Threads ${CMAKE_DL_LIBS})
+  endif()
 endif()
 
 enable_testing()
@@ -48,6 +59,10 @@ add_test(NAME gxpconv
                  ${CMAKE_SOURCE_DIR}/tests/data/vita2d/texture_f.gxp
                  ${CMAKE_SOURCE_DIR}/tests/data/vita2d/texture_tint_f.gxp
                  ${CMAKE_SOURCE_DIR}/tests/data/vita2d/texture_v.gxp)
+if(TARGET gxm_test)
+  add_test(NAME gxm COMMAND gxm_test ${CMAKE_SOURCE_DIR}/tests/data/vita2d)
+  set_tests_properties(gxm PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)
   add_test(NAME synthetic

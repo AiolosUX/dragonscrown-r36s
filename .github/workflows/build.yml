@@ -26,3 +26,18 @@ jobs:
         run: |
           mkdir -p build-mix && cp build/vita-inspect build-armhf/dcrt build-mix/
           BUILD_DIR=build-mix sh tests/run_synthetic.sh
+  renderer:
+    # The GXM renderer against Mesa's software OpenGL ES 3.1 (llvmpipe).
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake zlib1g-dev libsdl2-dev libgles-dev libgl1-mesa-dri xvfb
+      - name: Build
+        run: cmake -S . -B build -DDCRT_GXM_TEST=ON && cmake --build build -j
+      - name: Renderer test
+        run: xvfb-run -a -s "-screen 0 1024x768x24" ctest --test-dir build -R gxm --output-on-failure
