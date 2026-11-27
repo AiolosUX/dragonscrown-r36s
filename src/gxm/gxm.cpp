@@ -7,6 +7,7 @@
 // The process is 32-bit, so guest pointers are host pointers. Structures
 // the game owns (textures, surfaces) keep their documented 32-bit layout.
 #include <chrono>
+#include <thread>
 #include "gxm.h"
 
 #include <algorithm>
@@ -1708,6 +1709,11 @@ static void hle_ignore_state(Context *, uint32_t) {}
 // The swap callback runs on the display queue thread on the Vita once the
 // GPU is done. Drawing is already finished when this is called.
 static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, const void *data) {
+    // DCRT_SLOW_FRAME=ms (debugging): sleep that long every frame, to tell
+    // game-timing problems from GPU ones.
+    static const long slow_ms = std::getenv("DCRT_SLOW_FRAME") ? std::atol(std::getenv("DCRT_SLOW_FRAME")) : 0;
+    if (slow_ms > 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(slow_ms));
     g_vertex_ring.frame_done(g_frame);
     g_index_ring.frame_done(g_frame);
     g_uniform_ring.frame_done(g_frame);
