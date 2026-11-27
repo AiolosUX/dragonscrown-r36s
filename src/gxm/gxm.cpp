@@ -854,15 +854,28 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     }
 
     // Depth and stencil.
+    bool stencil_never = false;
     if (ctx->has_depth && !ctx->depth.disabled()) {
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(compare_func(ctx->depth_func >> 22));
         glDepthMask(ctx->depth_write == SCE_GXM_DEPTH_WRITE_ENABLED ? GL_TRUE : GL_FALSE);
         glEnable(GL_STENCIL_TEST);
-        glStencilOpSeparate(GL_FRONT_AND_BACK, stencil_op(ctx->stencil_fail), stencil_op(ctx->depth_fail),
-            stencil_op(ctx->depth_pass));
-        glStencilFuncSeparate(GL_FRONT_AND_BACK, compare_func(ctx->stencil_func >> 25), ctx->stencil_ref,
-            ctx->stencil_compare_mask);
+        if (ctx->stencil_func == SCE_GXM_STENCIL_FUNC_NEVER) {
+            // Games write stencil with func NEVER and a fail op (Dragon's
+            // Crown's per-frame stencil reset). The Mali driver skips such
+            // draws when they share a render pass with others, so write the
+            // same result as an ALWAYS test that changes nothing else.
+            stencil_never = true;
+            const GLenum op = stencil_op(ctx->stencil_fail);
+            glStencilOpSeparate(GL_FRONT_AND_BACK, op, op, op);
+            glStencilFuncSeparate(GL_FRONT_AND_BACK, GL_ALWAYS, ctx->stencil_ref, ctx->stencil_compare_mask);
+            glDepthMask(GL_FALSE);
+        } else {
+            glStencilOpSeparate(GL_FRONT_AND_BACK, stencil_op(ctx->stencil_fail), stencil_op(ctx->depth_fail),
+                stencil_op(ctx->depth_pass));
+            glStencilFuncSeparate(GL_FRONT_AND_BACK, compare_func(ctx->stencil_func >> 25), ctx->stencil_ref,
+                ctx->stencil_compare_mask);
+        }
         glStencilMaskSeparate(GL_FRONT_AND_BACK, ctx->stencil_write_mask);
     } else {
         glDisable(GL_DEPTH_TEST);
@@ -886,6 +899,9 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glDisable(GL_BLEND);
     }
+
+    if (stencil_never)
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
 
     // Textures: fragment units 0-15, vertex units 16-31.
     for (int i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; i++) {
