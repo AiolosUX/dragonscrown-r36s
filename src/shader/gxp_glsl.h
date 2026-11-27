@@ -30,6 +30,9 @@ typedef struct {
     /* SceGxmTextureFormat for each texture unit, 0 when unknown. */
     uint32_t vertex_textures[16];
     uint32_t fragment_textures[16];
+    /* Nonzero when the GPU has GL_EXT_shader_framebuffer_fetch: fragment
+     * programs that blend in the shader then read the current colour. */
+    int framebuffer_fetch;
 } DcShaderHints;
 
 /* Returns malloc'd GLSL ES source, or NULL on failure. name is only used
