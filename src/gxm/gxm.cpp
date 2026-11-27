@@ -6,6 +6,7 @@
 //
 // The process is 32-bit, so guest pointers are host pointers. Structures
 // the game owns (textures, surfaces) keep their documented 32-bit layout.
+#include <chrono>
 #include "gxm.h"
 
 #include <algorithm>
@@ -1482,8 +1483,13 @@ static void hle_ignore_state(Context *, uint32_t) {}
 static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, const void *data) {
     g_frame++;
     if (g_trace && (g_frame <= 3 || g_frame % 60 == 0)) {
-        GXM_LOG("frame %u: %u scenes, %u draws since last report, %zu textures, %zu surfaces\n", g_frame, g_scenes,
-            g_draws, g_textures.size(), g_surfaces.size());
+        static auto last = std::chrono::steady_clock::now();
+        auto now = std::chrono::steady_clock::now();
+        double secs = std::chrono::duration<double>(now - last).count();
+        last = now;
+        GXM_LOG("frame %u: %u scenes, %u draws since last report, %zu textures, %zu surfaces, %.1f fps\n", g_frame,
+            g_scenes, g_draws, g_textures.size(), g_surfaces.size(),
+            (g_frame > 3 && secs > 0) ? 60.0 / secs : 0.0);
         g_scenes = g_draws = 0;
     }
     if (g_display_cb)
