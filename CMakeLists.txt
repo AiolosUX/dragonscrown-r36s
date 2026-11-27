@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 cmake_minimum_required(VERSION 3.13)
-project(dcrt C ASM)
+project(dcrt C CXX ASM)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -15,6 +15,8 @@ target_include_directories(vitaelf PUBLIC src)
 target_link_libraries(vitaelf PUBLIC ZLIB::ZLIB)
 
 add_executable(vita-inspect tools/vita_inspect.c)
+
+add_subdirectory(third_party)
 target_link_libraries(vita-inspect PRIVATE vitaelf)
 
 # The runtime itself runs Vita ARMv7 code natively, so it only builds for
@@ -37,6 +39,15 @@ else()
 endif()
 
 enable_testing()
+add_test(NAME gxpconv
+         COMMAND gxpconv
+                 ${CMAKE_SOURCE_DIR}/tests/data/vita2d/clear_f.gxp
+                 ${CMAKE_SOURCE_DIR}/tests/data/vita2d/clear_v.gxp
+                 ${CMAKE_SOURCE_DIR}/tests/data/vita2d/color_f.gxp
+                 ${CMAKE_SOURCE_DIR}/tests/data/vita2d/color_v.gxp
+                 ${CMAKE_SOURCE_DIR}/tests/data/vita2d/texture_f.gxp
+                 ${CMAKE_SOURCE_DIR}/tests/data/vita2d/texture_tint_f.gxp
+                 ${CMAKE_SOURCE_DIR}/tests/data/vita2d/texture_v.gxp)
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)
   add_test(NAME synthetic
