@@ -25,6 +25,12 @@ extern const HleNamed hle_io_table[];
 extern const unsigned hle_io_count;
 extern const HleNamed hle_misc_table[];
 extern const unsigned hle_misc_count;
+extern const HleNamed hle_ngs_table[];
+extern const unsigned hle_ngs_count;
+extern const HleNamed hle_gxm_table[];
+extern const unsigned hle_gxm_count;
+extern const HleNamed hle_net_table[];
+extern const unsigned hle_net_count;
 
 void hle_register_all(void);
 
