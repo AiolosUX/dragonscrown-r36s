@@ -1073,6 +1073,41 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     glDrawElements(primitive_mode(prim), static_cast<GLsizei>(index_count),
         index_size == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, reinterpret_cast<const void *>(index_at));
 
+    // DCRT_DRAW_PROBE=N: for every draw of frame N, read the surface back and
+    // log how much of it is non-black, with the draw's stencil/blend state.
+    static const long probe_frame = std::getenv("DCRT_DRAW_PROBE") ? std::atol(std::getenv("DCRT_DRAW_PROBE")) : -1;
+    if (probe_frame >= 0 && g_frame == static_cast<uint32_t>(probe_frame) && target) {
+        static std::vector<uint8_t> px;
+        static uint32_t probe_index;
+        const uint32_t w = target->width, h = target->height;
+        px.resize(static_cast<size_t>(w) * h * 4);
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        glReadPixels(0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h), GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        uint32_t lit = 0, x0 = w, y0 = h, x1 = 0, y1 = 0, maxc = 0;
+        for (uint32_t y = 0; y < h; y++)
+            for (uint32_t x = 0; x < w; x++) {
+                const uint8_t *p = &px[(static_cast<size_t>(y) * w + x) * 4];
+                const uint32_t c = std::max({ p[0], p[1], p[2] });
+                if (c) {
+                    lit++;
+                    x0 = std::min(x0, x); y0 = std::min(y0, y); x1 = std::max(x1, x); y1 = std::max(y1, y);
+                    maxc = std::max(maxc, c);
+                }
+            }
+        const uint32_t def = SCE_GXM_DEFAULT_UNIFORM_BUFFER_CONTAINER_INDEX;
+        const float *vu = static_cast<const float *>(ctx->vertex_default);
+        const uint32_t nvu = vu ? vp.uniforms.sizes[def] : 0;
+        GXM_LOG("probe %u: surf %#x vp %08x fp %08x prim %#x n %u | stencil f%u ref %u m%#x/%#x ops %u/%u/%u depth f%u w%d"
+                " | tex0 %08x | vu[12..] %g %g %g %g alpha %g | lit %u max %u bbox %u,%u-%u,%u\n",
+            ++probe_index, target->address, vp.program->binary_guid, fp.program->binary_guid, prim, index_count,
+            ctx->stencil_func >> 25, ctx->stencil_ref, ctx->stencil_compare_mask, ctx->stencil_write_mask,
+            static_cast<unsigned>(ctx->stencil_fail), static_cast<unsigned>(ctx->depth_fail),
+            static_cast<unsigned>(ctx->depth_pass), ctx->depth_func >> 22, ctx->depth_write == SCE_GXM_DEPTH_WRITE_ENABLED,
+            fp.textures_used[0] ? reinterpret_cast<const uint32_t *>(&ctx->textures[0])[2] : 0u,
+            nvu > 15 ? vu[12] : 0.0f, nvu > 15 ? vu[13] : 0.0f, nvu > 15 ? vu[14] : 0.0f, nvu > 15 ? vu[15] : 0.0f,
+            nvu > 21 ? vu[21] : 0.0f, lit, maxc, lit ? x0 : 0, lit ? y0 : 0, x1, y1);
+    }
+
     if (g_trace) {
         static uint32_t traced;
         static const uint32_t limit = std::getenv("DCRT_TRACE_DRAWS") ? std::atoi(std::getenv("DCRT_TRACE_DRAWS")) : 200;
