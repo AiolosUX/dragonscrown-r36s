@@ -251,12 +251,54 @@ struct Ring {
         : target(t)
         , size(s) {}
 
-    // Copies data into the buffer; returns its offset. Leaves it bound.
+    GLuint last = 0; // buffer the last push wrote to
+    // Pool mode (the default): every push gets its own buffer object, filled
+    // once with glBufferData. The Mali driver resolves a draw's buffer
+    // contents only when the render pass runs, so writing into a buffer that
+    // earlier draws of the same pass use (even at other offsets) broke all
+    // but one draw per pass. Buffers come back for reuse after 4 frames.
+    std::vector<GLuint> free_list;
+    std::vector<GLuint> in_flight[4];
+
+    static int mode() {
+        static const int m = [] {
+            const char *v = std::getenv("DCRT_RING");
+            if (v && !std::strcmp(v, "unsync")) return 0;
+            if (v && !std::strcmp(v, "sync")) return 1;
+            if (v && !std::strcmp(v, "subdata")) return 2;
+            return 3;
+        }();
+        return m;
+    }
+
+    void frame_done(uint32_t frame) {
+        auto &slot = in_flight[(frame + 1) % 4];
+        free_list.insert(free_list.end(), slot.begin(), slot.end());
+        slot.clear();
+    }
+
+    // Copies data into a buffer; returns its offset in `last`. Leaves it bound.
     // Each draw writes a fresh range through an unsynchronized map, so the
     // driver never has to copy a buffer the GPU is still reading (with
     // glBufferSubData, Mali shadow-copies the whole buffer on every call).
     // When the buffer is full its storage is orphaned and writing restarts.
     size_t push(const void *data, size_t bytes, size_t alignment) {
+        if (mode() == 3) {
+            GLuint b;
+            if (free_list.empty()) {
+                glGenBuffers(1, &b);
+            } else {
+                b = free_list.back();
+                free_list.pop_back();
+            }
+            glBindBuffer(target, b);
+            glBufferData(target, static_cast<GLsizeiptr>(std::max<size_t>(bytes, 16)), nullptr, GL_STREAM_DRAW);
+            if (bytes)
+                glBufferSubData(target, 0, static_cast<GLsizeiptr>(bytes), data);
+            in_flight[g_frame % 4].push_back(b);
+            last = b;
+            return 0;
+        }
         if (!buffer) {
             glGenBuffers(1, &buffer);
             glBindBuffer(target, buffer);
@@ -274,15 +316,10 @@ struct Ring {
         if (bytes) {
             // DCRT_RING=sync maps without the unsynchronized bit and
             // DCRT_RING=subdata uses glBufferSubData, to compare drivers.
-            static const int mode = [] {
-                const char *m = std::getenv("DCRT_RING");
-                if (m && !std::strcmp(m, "sync")) return 1;
-                if (m && !std::strcmp(m, "subdata")) return 2;
-                return 0;
-            }();
-            void *dst = mode == 2 ? nullptr
+            const int m = mode();
+            void *dst = m == 2 ? nullptr
                 : glMapBufferRange(target, static_cast<GLintptr>(pos), static_cast<GLsizeiptr>(bytes),
-                      GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | (mode == 0 ? GL_MAP_UNSYNCHRONIZED_BIT : 0));
+                      GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | (m == 0 ? GL_MAP_UNSYNCHRONIZED_BIT : 0));
             if (dst) {
                 std::memcpy(dst, data, bytes);
                 glUnmapBuffer(target);
@@ -292,6 +329,7 @@ struct Ring {
         }
         const size_t at = pos;
         pos += bytes;
+        last = buffer;
         return at;
     }
 };
@@ -780,7 +818,7 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
         if (default_buffer && u.offsets[def] != static_cast<uint32_t>(-1))
             std::memcpy(staging.data() + u.offsets[def] * 4, default_buffer, std::min<size_t>(u.sizes[def] * 4, UNIFORM_BYTES));
         const size_t at = g_uniform_ring.push(staging.data(), staging.size(), static_cast<size_t>(g_ubo_align));
-        glBindBufferRange(GL_UNIFORM_BUFFER, binding, g_uniform_ring.buffer, static_cast<GLintptr>(at),
+        glBindBufferRange(GL_UNIFORM_BUFFER, binding, g_uniform_ring.last, static_cast<GLintptr>(at),
             static_cast<GLsizeiptr>(staging.size()));
     };
     upload_uniforms(vp.uniforms, ctx->vertex_default, 0);
@@ -815,9 +853,9 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     RenderFragInfo finfo{};
     finfo.res_multiplier = 1.0f;
     size_t at = g_uniform_ring.push(&vinfo, sizeof(vinfo), static_cast<size_t>(g_ubo_align));
-    glBindBufferRange(GL_UNIFORM_BUFFER, 2, g_uniform_ring.buffer, static_cast<GLintptr>(at), sizeof(vinfo));
+    glBindBufferRange(GL_UNIFORM_BUFFER, 2, g_uniform_ring.last, static_cast<GLintptr>(at), sizeof(vinfo));
     at = g_uniform_ring.push(&finfo, sizeof(finfo), static_cast<size_t>(g_ubo_align));
-    glBindBufferRange(GL_UNIFORM_BUFFER, 3, g_uniform_ring.buffer, static_cast<GLintptr>(at), sizeof(finfo));
+    glBindBufferRange(GL_UNIFORM_BUFFER, 3, g_uniform_ring.last, static_cast<GLintptr>(at), sizeof(finfo));
 
     // Region clip.
     switch (ctx->region_clip_mode) {
@@ -930,11 +968,13 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
         stream_bytes[a.streamIndex] = std::max(stream_bytes[a.streamIndex], len);
     }
     size_t stream_offset[SCE_GXM_MAX_VERTEX_STREAMS] = {};
+    GLuint stream_buffer[SCE_GXM_MAX_VERTEX_STREAMS] = {};
     for (size_t i = 0; i < SCE_GXM_MAX_VERTEX_STREAMS; i++) {
-        if (stream_bytes[i] && ctx->stream_data[i])
+        if (stream_bytes[i] && ctx->stream_data[i]) {
             stream_offset[i] = g_vertex_ring.push(ctx->stream_data[i], stream_bytes[i], 4);
+            stream_buffer[i] = g_vertex_ring.last;
+        }
     }
-    glBindBuffer(GL_ARRAY_BUFFER, g_vertex_ring.buffer);
 
     static uint32_t enabled_attribs;
     uint32_t now_enabled = 0;
@@ -988,6 +1028,7 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
                 break;
             }
         }
+        glBindBuffer(GL_ARRAY_BUFFER, stream_buffer[a.streamIndex]);
         for (uint32_t i = 0; i < array_size; i++) {
             const GLuint location = info.location + i;
             const void *offset = reinterpret_cast<const void *>(stream_offset[a.streamIndex] + a.offset + i * element_size);
@@ -1667,6 +1708,9 @@ static void hle_ignore_state(Context *, uint32_t) {}
 // The swap callback runs on the display queue thread on the Vita once the
 // GPU is done. Drawing is already finished when this is called.
 static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, const void *data) {
+    g_vertex_ring.frame_done(g_frame);
+    g_index_ring.frame_done(g_frame);
+    g_uniform_ring.frame_done(g_frame);
     g_frame++;
     if (g_trace && (g_frame <= 3 || g_frame % 60 == 0)) {
         static auto last = std::chrono::steady_clock::now();
