@@ -16,6 +16,9 @@
     X(PFNGLBINDBUFFERPROC, glBindBuffer)                                   \
     X(PFNGLBUFFERDATAPROC, glBufferData)                                   \
     X(PFNGLBUFFERSUBDATAPROC, glBufferSubData)                             \
+    X(PFNGLMAPBUFFERRANGEPROC, glMapBufferRange)                           \
+    X(PFNGLUNMAPBUFFERPROC, glUnmapBuffer)                                 \
+    X(PFNGLFLUSHPROC, glFlush)                                             \
     X(PFNGLBINDBUFFERRANGEPROC, glBindBufferRange)                         \
     X(PFNGLGENTEXTURESPROC, glGenTextures)                                 \
     X(PFNGLDELETETEXTURESPROC, glDeleteTextures)                           \
