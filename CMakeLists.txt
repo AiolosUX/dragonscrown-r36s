@@ -19,9 +19,11 @@ target_link_libraries(vita-inspect PRIVATE vitaelf)
 # The runtime itself runs Vita ARMv7 code natively, so it only builds for
 # 32-bit ARM hard-float (armhf). Use cmake/armhf-toolchain.cmake to cross build.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|armv7.*|armhf)$")
-  add_executable(dcrt src/main.c src/loader.c src/hle.c src/thunk.S)
+  add_executable(dcrt src/main.c src/loader.c src/hle.c src/hle_kernel.c
+                      src/hle_libc.c src/hle_io.c src/hle_misc.c src/thunk.S)
   target_compile_options(dcrt PRIVATE -marm)
-  target_link_libraries(dcrt PRIVATE vitaelf)
+  find_package(Threads REQUIRED)
+  target_link_libraries(dcrt PRIVATE vitaelf Threads::Threads m)
 else()
   message(STATUS "Not an armhf target: building vita-inspect only")
 endif()

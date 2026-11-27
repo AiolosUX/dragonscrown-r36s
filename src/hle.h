@@ -1,10 +1,47 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
- * Registry of native implementations. Each module (kernel, gxm, ngs...) adds
- * a table here as it is written. Phase 1 has none, so every import is logged.
+ * Native implementations of Vita system calls, registered by name. Names
+ * are resolved to NIDs through the vita-headers database at startup, so a
+ * typo shows up as a warning instead of a silent miss.
  */
 #ifndef DC_HLE_H
 #define DC_HLE_H
 
+#include <stdint.h>
+
+typedef struct {
+    const char *library;
+    const char *name;
+    void (*fn)(void);
+} HleNamed;
+
+#define HLE(lib, func) {lib, #func, (void (*)(void))hle_##func}
+#define HLE_AS(lib, name, impl) {lib, name, (void (*)(void))(impl)}
+
+extern const HleNamed hle_kernel_table[];
+extern const unsigned hle_kernel_count;
+extern const HleNamed hle_libc_table[];
+extern const unsigned hle_libc_count;
+extern const HleNamed hle_io_table[];
+extern const unsigned hle_io_count;
+extern const HleNamed hle_misc_table[];
+extern const unsigned hle_misc_count;
+
 void hle_register_all(void);
+
+/* Vita kernel object ids. */
+typedef int32_t SceUID;
+
+#define SCE_OK 0
+#define SCE_KERNEL_ERROR_UNKNOWN_UID 0x80028001
+#define SCE_KERNEL_ERROR_WAIT_TIMEOUT 0x80028005
+#define SCE_KERNEL_ERROR_EVENT_COND 0x80028202
+#define SCE_KERNEL_ERROR_NO_MEMORY 0x80020004
+/* File errors are 0x80010000 | errno. */
+#define SCE_ERRNO(e) ((int)(0x80010000u | (unsigned)(e)))
+
+/* Host directory that stands in for app0: (the game folder). */
+const char *hle_app0_dir(void);
+/* Host directory for savedata0: and ux0:data. */
+const char *hle_save_dir(void);
 
 #endif

@@ -17,4 +17,7 @@ extern const unsigned nid_db_count;
  * library, then to NULL. */
 const char *nid_lookup(const char *library, uint32_t nid);
 
+/* NID of `name` in `library`; returns 0 and sets *found=0 if unknown. */
+uint32_t nid_find(const char *library, const char *name, int *found);
+
 #endif
