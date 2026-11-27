@@ -15,12 +15,14 @@
 #endif
 
 extern void dc_import_trampoline(void);
+extern void dc_trace_trampoline(void);
 
 typedef struct {
     const char *library;
     uint32_t nid;
     const char *name;
     unsigned calls;
+    HleFunc fn; /* bound implementation, or NULL */
 } ImportInfo;
 
 static HleBinding *g_hle;
@@ -77,6 +79,23 @@ uint32_t dc_import_dispatch(uint32_t index, uint32_t *regs)
         exit(3);
     }
     return 0;
+}
+
+/* DCRT_TRACE_HLE=N logs the first N calls (default 5) of every bound
+ * import before running it. dc_trace_trampoline saves the argument
+ * registers, calls this, then jumps to the returned implementation. */
+static unsigned g_trace_max;
+
+HleFunc dc_trace_dispatch(uint32_t index, const uint32_t *regs)
+{
+    ImportInfo *ii = &g_imports[index];
+    unsigned calls = __atomic_add_fetch(&ii->calls, 1, __ATOMIC_RELAXED);
+    if (calls <= g_trace_max)
+        fprintf(stderr, "[dcrt] call %s::%s r0=%#x r1=%#x r2=%#x r3=%#x lr=%#x%s\n",
+                ii->library, ii->name ? ii->name : "?", regs[0], regs[1],
+                regs[2], regs[3], regs[5],
+                calls == g_trace_max ? " (further calls not logged)" : "");
+    return ii->fn;
 }
 
 /* ARM-mode encodings used to rewrite a 12-byte Vita import stub as
@@ -167,6 +186,12 @@ int loader_map(const VitaModule *m, LoadedModule *out, char *err,
         set_err(err, errlen, "out of memory for import thunks");
         return -1;
     }
+    const char *tr = getenv("DCRT_TRACE_HLE");
+    if (tr && *tr) {
+        g_trace_max = (unsigned)strtoul(tr, NULL, 0);
+        if (!g_trace_max)
+            g_trace_max = 5;
+    }
     unsigned idx = 0;
     for (uint32_t i = 0; i < m->num_imports; i++) {
         const VitaImportLib *l = &m->imports[i];
@@ -181,8 +206,17 @@ int loader_map(const VitaModule *m, LoadedModule *out, char *err,
                 return -1;
             }
             HleFunc fn = hle_find(l->library, ii->nid);
+            ii->fn = fn;
             uint32_t target;
-            if (fn) {
+            if (fn && g_trace_max) {
+                uint32_t *t = thunks + 4 * idx;
+                t[0] = 0xE59FC000u;
+                t[1] = 0xE59FF000u;
+                t[2] = idx;
+                t[3] = (uint32_t)(uintptr_t)dc_trace_trampoline;
+                target = (uint32_t)(uintptr_t)t;
+                out->bound++;
+            } else if (fn) {
                 target = (uint32_t)(uintptr_t)fn;
                 out->bound++;
             } else {
