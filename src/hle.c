@@ -52,4 +52,7 @@ void hle_register_all(void)
     register_named(hle_libc_table, hle_libc_count);
     register_named(hle_io_table, hle_io_count);
     register_named(hle_misc_table, hle_misc_count);
+    register_named(hle_ngs_table, hle_ngs_count);
+    register_named(hle_gxm_table, hle_gxm_count);
+    register_named(hle_net_table, hle_net_count);
 }

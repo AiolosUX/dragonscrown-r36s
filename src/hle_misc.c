@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
  * Small system libraries: sysmodule, controller, power, clock, display,
- * app manager. The GXM entries here are placeholders that report success
- * so start-up can continue; phase 3 replaces them with a real renderer.
+ * app manager.
  */
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -100,10 +99,5 @@ const HleNamed hle_misc_table[] = {
     HLE_AS("SceDisplay", "sceDisplayWaitVblankStartCB", hle_sceDisplayWaitVblankStart),
     HLE_AS("SceDisplayUser", "sceDisplaySetFrameBuf", hle_ok),
     HLE("SceAppMgrUser", _sceAppMgrGetAppState),
-    /* GXM placeholders until phase 3 */
-    HLE_AS("SceGxm", "sceGxmInitialize", hle_ok),
-    HLE_AS("SceGxm", "sceGxmMapMemory", hle_ok),
-    HLE_AS("SceGxm", "sceGxmMapVertexUsseMemory", hle_ok),
-    HLE_AS("SceGxm", "sceGxmMapFragmentUsseMemory", hle_ok),
 };
 const unsigned hle_misc_count = sizeof(hle_misc_table) / sizeof(hle_misc_table[0]);
