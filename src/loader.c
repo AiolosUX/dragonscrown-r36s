@@ -221,13 +221,42 @@ int loader_map(const VitaModule *m, LoadedModule *out, char *err,
     return 0;
 }
 
+/* module_info stores module_start without the Thumb bit, so decide the
+ * instruction set from the code itself: ARM instructions at a function
+ * entry almost always use the "always" condition (top nibble 0xE), while a
+ * Thumb-2 entry starts with 16-bit or 32-bit Thumb encodings.
+ * DCRT_ENTRY_MODE=arm|thumb overrides the guess. */
+uint32_t loader_entry_address(uint32_t addr, const char **mode)
+{
+    const char *force = getenv("DCRT_ENTRY_MODE");
+    int thumb;
+    if (addr & 1) {
+        thumb = 1;
+    } else if (force && strcmp(force, "arm") == 0) {
+        thumb = 0;
+    } else if (force && strcmp(force, "thumb") == 0) {
+        thumb = 1;
+    } else {
+        uint32_t w0 = *(const uint32_t *)(uintptr_t)addr;
+        uint32_t w1 = *(const uint32_t *)(uintptr_t)(addr + 4);
+        thumb = !((w0 >> 28) == 0xE && (w1 >> 28) == 0xE);
+    }
+    if (mode)
+        *mode = thumb ? "thumb" : "arm";
+    return thumb ? (addr | 1u) : (addr & ~1u);
+}
+
 int loader_call_start(const VitaModule *m, uint32_t args, void *argp)
 {
     if (!m->module_start)
         return -1;
-    /* Bit 0 marks Thumb code; calling through a function pointer keeps it,
-     * so blx switches state correctly. */
-    int (*start)(uint32_t, void *) =
-        (int (*)(uint32_t, void *))(uintptr_t)m->module_start;
+    const char *mode;
+    uint32_t entry = loader_entry_address(m->module_start, &mode);
+    const uint8_t *b = (const uint8_t *)(uintptr_t)(m->module_start & ~1u);
+    fprintf(stderr,
+            "[dcrt] entry %#x mode=%s first bytes %02x%02x %02x%02x %02x%02x %02x%02x\n",
+            entry, mode, b[1], b[0], b[3], b[2], b[5], b[4], b[7], b[6]);
+    /* Calling through a pointer with bit 0 set makes blx enter Thumb. */
+    int (*start)(uint32_t, void *) = (int (*)(uint32_t, void *))(uintptr_t)entry;
     return start(args, argp);
 }
