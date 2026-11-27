@@ -985,8 +985,12 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
         static uint32_t traced;
         static const uint32_t limit = std::getenv("DCRT_TRACE_DRAWS") ? std::atoi(std::getenv("DCRT_TRACE_DRAWS")) : 200;
         if (traced++ < limit) {
-            GXM_LOG("draw prim %#x count %u vp %08x fp %08x textures %#lx err %#x\n", prim, index_count,
-                vp.program->binary_guid, fp.program->binary_guid, fp.textures_used.to_ulong(), glGetError());
+            GXM_LOG("draw prim %#x count %u vp %08x fp %08x textures %#lx viewport %d off %.1f,%.1f scale %.1f,%.1f "
+                    "clip %u,%u-%u,%u err %#x\n",
+                prim, index_count, vp.program->binary_guid, fp.program->binary_guid, fp.textures_used.to_ulong(),
+                static_cast<int>(ctx->viewport_mode), ctx->viewport_offset[0], ctx->viewport_offset[1],
+                ctx->viewport_scale[0], ctx->viewport_scale[1], ctx->clip_min[0], ctx->clip_min[1], ctx->clip_max[0],
+                ctx->clip_max[1], glGetError());
         }
     }
     return 0;
@@ -1503,6 +1507,37 @@ int gxm_present_surface(const void *base, uint32_t width, uint32_t height) {
     auto it = g_surfaces.find(gaddr(base));
     if (it == g_surfaces.end() || !it->second.texture)
         return 0;
+    // DCRT_DUMP_FRAMES=300,900 writes those presented frames to frameN.ppm
+    // in the working directory, to see what the GPU drew.
+    static const char *dump = std::getenv("DCRT_DUMP_FRAMES");
+    if (dump) {
+        bool want = false;
+        for (const char *p = dump; *p;) {
+            char *end;
+            unsigned long n = std::strtoul(p, &end, 10);
+            if (end == p) break;
+            if (n == g_frame) want = true;
+            p = *end ? end + 1 : end;
+        }
+        if (want && !video_gl_acquire()) {
+            const Surface &s = it->second;
+            std::vector<uint8_t> px(static_cast<size_t>(s.width) * s.height * 4);
+            glBindFramebuffer(GL_FRAMEBUFFER, s.fbo);
+            glPixelStorei(GL_PACK_ALIGNMENT, 4);
+            glReadPixels(0, 0, static_cast<GLsizei>(s.width), static_cast<GLsizei>(s.height), GL_RGBA, GL_UNSIGNED_BYTE,
+                px.data());
+            char name[64];
+            std::snprintf(name, sizeof name, "frame%u.ppm", g_frame);
+            if (FILE *f = std::fopen(name, "wb")) {
+                std::fprintf(f, "P6\n%u %u\n255\n", s.width, s.height);
+                for (size_t i = 0; i < px.size(); i += 4)
+                    std::fwrite(&px[i], 1, 3, f);
+                std::fclose(f);
+                GXM_LOG("wrote %s (surface %#x, format %#x)\n", name, s.address, s.format);
+            }
+            video_gl_release();
+        }
+    }
     video_present_texture(it->second.texture, std::min(width, it->second.width), std::min(height, it->second.height));
     return 1;
 }
