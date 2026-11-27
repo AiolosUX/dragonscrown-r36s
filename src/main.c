@@ -6,6 +6,7 @@
  * real implementations replace the stubs.
  */
 #define _GNU_SOURCE
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,29 @@ static void dump_mem(const char *tag, unsigned long addr, unsigned long len)
             buf[n++] = '\n';
             (void)!write(2, buf, (size_t)n);
         }
+    }
+}
+
+/* Dumps 32 bytes at each register that points at readable memory. write()
+ * to /dev/null fails with EFAULT instead of faulting, which makes it a safe
+ * probe inside a signal handler. */
+static int g_null_fd = -1;
+
+static void dump_reg_targets(const mcontext_t *mc)
+{
+    const unsigned long r[13] = {mc->arm_r0, mc->arm_r1, mc->arm_r2,
+                                 mc->arm_r3, mc->arm_r4, mc->arm_r5,
+                                 mc->arm_r6, mc->arm_r7, mc->arm_r8,
+                                 mc->arm_r9, mc->arm_r10, mc->arm_fp,
+                                 mc->arm_ip};
+    char tag[8];
+    for (int i = 0; i < 13; i++) {
+        if (r[i] < 0x10000 || g_null_fd < 0)
+            continue;
+        if (write(g_null_fd, (const void *)r[i], 32) != 32)
+            continue;
+        snprintf(tag, sizeof(tag), "*r%d", i);
+        dump_mem(tag, r[i], 32);
     }
 }
 
@@ -73,8 +97,11 @@ static void on_fault(int sig, siginfo_t *si, void *ctx)
             dump_mem("code", pc - 0x200, 0x240);
         }
     }
-    if (g_crash_dump && mc->arm_sp)
-        dump_mem("stack", mc->arm_sp & ~15ul, 0x100);
+    if (g_crash_dump) {
+        dump_reg_targets(mc);
+        if (mc->arm_sp)
+            dump_mem("stack", mc->arm_sp & ~15ul, 0x100);
+    }
     _exit(128 + sig);
 }
 
@@ -82,6 +109,8 @@ static void install_fault_handlers(void)
 {
     const char *d = getenv("DCRT_CRASH_DUMP");
     g_crash_dump = d && *d == '1';
+    if (g_crash_dump)
+        g_null_fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = on_fault;

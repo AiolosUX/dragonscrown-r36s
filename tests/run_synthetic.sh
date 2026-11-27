@@ -20,5 +20,8 @@ if [ -x "$build/dcrt" ]; then
   echo "$out" | grep -q "imports bound=1 stubbed=1" || { echo "FAIL binding"; exit 1; }
   echo "$out" | grep -q "unimplemented SceDcTest::? (22222222) r0=0x5" || { echo "FAIL stub log"; exit 1; }
   echo "$out" | grep -q "module_start returned 21" || { echo "FAIL return value"; exit 1; }
+  out=$(DCRT_SELFTEST=1 DCRT_TRACE_HLE=1 $runner "$build/dcrt" --run "$tmp/syn.self" 2>&1)
+  echo "$out" | grep -q "call SceDcTest::? r0=0x7" || { echo "FAIL trace log"; exit 1; }
+  echo "$out" | grep -q "module_start returned 21" || { echo "FAIL traced return value"; exit 1; }
 fi
 echo "PASS"
