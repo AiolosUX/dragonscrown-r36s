@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -16,8 +17,27 @@
 #include "loader.h"
 #include "vita_elf.h"
 
+static int g_crash_dump;
+
+/* Hex dump of [p, p+len) as 16-byte lines tagged with their address. */
+static void dump_mem(const char *tag, unsigned long addr, unsigned long len)
+{
+    char buf[128];
+    for (unsigned long a = addr; a < addr + len; a += 16) {
+        const unsigned char *p = (const unsigned char *)a;
+        int n = snprintf(buf, sizeof(buf), "[dcrt] %s %08lx:", tag, a);
+        for (int i = 0; i < 16 && n > 0 && n < (int)sizeof(buf) - 4; i++)
+            n += snprintf(buf + n, sizeof(buf) - (size_t)n, " %02x", p[i]);
+        if (n > 0 && n < (int)sizeof(buf) - 1) {
+            buf[n++] = '\n';
+            (void)!write(2, buf, (size_t)n);
+        }
+    }
+}
+
 /* Prints where the game faulted, so a crash on the device can be traced
- * back to an address in eboot.bin. */
+ * back to an address in the loaded image (0x81000000 + offset). With
+ * DCRT_CRASH_DUMP=1 it also dumps the code before pc and the stack. */
 static void on_fault(int sig, siginfo_t *si, void *ctx)
 {
     const ucontext_t *uc = ctx;
@@ -32,21 +52,36 @@ static void on_fault(int sig, siginfo_t *si, void *ctx)
                      mc->arm_r0, mc->arm_r1, mc->arm_r2, mc->arm_r3, mc->arm_ip);
     if (n > 0)
         (void)!write(2, buf, (size_t)n);
+    n = snprintf(buf, sizeof(buf),
+                 "[dcrt] r4=%#lx r5=%#lx r6=%#lx r7=%#lx r8=%#lx r9=%#lx "
+                 "r10=%#lx r11=%#lx\n",
+                 mc->arm_r4, mc->arm_r5, mc->arm_r6, mc->arm_r7, mc->arm_r8,
+                 mc->arm_r9, mc->arm_r10, mc->arm_fp);
+    if (n > 0)
+        (void)!write(2, buf, (size_t)n);
     if (mc->arm_pc >= 0x81000000ul && mc->arm_pc < 0x82000000ul) {
         const unsigned char *p = (const unsigned char *)(mc->arm_pc & ~1ul);
         n = snprintf(buf, sizeof(buf),
                      "[dcrt] code at pc: %02x%02x %02x%02x %02x%02x %02x%02x "
-                     "(eboot offset %#lx)\n",
+                     "(image offset %#lx)\n",
                      p[1], p[0], p[3], p[2], p[5], p[4], p[7], p[6],
                      (mc->arm_pc & ~1ul) - 0x81000000ul);
         if (n > 0)
             (void)!write(2, buf, (size_t)n);
+        if (g_crash_dump) {
+            unsigned long pc = mc->arm_pc & ~15ul;
+            dump_mem("code", pc - 0x200, 0x240);
+        }
     }
+    if (g_crash_dump && mc->arm_sp)
+        dump_mem("stack", mc->arm_sp & ~15ul, 0x100);
     _exit(128 + sig);
 }
 
 static void install_fault_handlers(void)
 {
+    const char *d = getenv("DCRT_CRASH_DUMP");
+    g_crash_dump = d && *d == '1';
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = on_fault;
