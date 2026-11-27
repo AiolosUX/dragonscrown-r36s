@@ -157,6 +157,35 @@ static void install_fault_handlers(void)
     sigaction(SIGTRAP, &sa, NULL);
 }
 
+/* Libraries loaded later (the GL driver, SDL) may put their own SIGSEGV
+ * handler in front of ours; it re-raises the signal, and the report then
+ * shows that raise instead of the real fault. Called again once video is up:
+ * names any handler it replaces and puts ours back. */
+void dc_reinstall_fault_handlers(const char *when)
+{
+    static const int sigs[] = { SIGILL, SIGSEGV, SIGBUS, SIGTRAP };
+    for (unsigned i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+        struct sigaction old;
+        if (sigaction(sigs[i], NULL, &old))
+            continue;
+        void *h = (old.sa_flags & SA_SIGINFO) ? (void *)old.sa_sigaction : (void *)old.sa_handler;
+        if (h == (void *)on_fault)
+            continue;
+        Dl_info di;
+        const char *lib = "?", *sym = "?";
+        if (h && h != (void *)SIG_DFL && h != (void *)SIG_IGN && dladdr(h, &di)) {
+            lib = di.dli_fname ? di.dli_fname : "?";
+            sym = di.dli_sname ? di.dli_sname : "?";
+        }
+        fprintf(stderr, "[dcrt] %s: signal %d handler %p (%s %s) replaced by dcrt's\n", when, sigs[i], h, lib, sym);
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = on_fault;
+        sa.sa_flags = SA_SIGINFO;
+        sigaction(sigs[i], &sa, NULL);
+    }
+}
+
 int main(int argc, char **argv)
 {
     install_fault_handlers();
