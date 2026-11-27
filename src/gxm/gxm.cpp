@@ -690,7 +690,25 @@ GLuint fragment_shader(FragmentProgram &fp, const Context &ctx) {
     auto it = fp.shaders.find(key);
     if (it != fp.shaders.end())
         return it->second;
-    const std::string src = translate(fp.program, hints, "frag");
+    std::string src = translate(fp.program, hints, "frag");
+    // Debugging rewrites of the translated fragment shader, to find what in
+    // the textured shaders trips the Mali DATA_INVALID_FAULT:
+    // DCRT_FS_LOD=1 samples with textureLod(..., 0.0) (no derivatives),
+    // DCRT_FS_NODISCARD=1 removes discard, DCRT_FS_MEDIUMP=1 makes samplers
+    // mediump.
+    static const bool fs_lod = env_flag("DCRT_FS_LOD");
+    static const bool fs_nodiscard = env_flag("DCRT_FS_NODISCARD");
+    static const bool fs_mediump = env_flag("DCRT_FS_MEDIUMP");
+    if (!src.empty()) {
+        if (fs_lod)
+            src = std::regex_replace(src, std::regex(R"(\btexture\((\w+), ([^;]*)\);)"), "textureLod($1, $2, 0.0);");
+        if (fs_nodiscard)
+            src = std::regex_replace(src, std::regex(R"(\bdiscard;)"), "{}");
+        if (fs_mediump)
+            src = std::regex_replace(src, std::regex(R"(highp sampler)"), "mediump sampler");
+        if ((fs_lod || fs_nodiscard || fs_mediump) && fp.textures_used.any() && env_flag("DCRT_SHADER_DUMP"))
+            std::fprintf(stderr, "---- rewritten frag_%08x\n%s\n", fp.program->binary_guid, src.c_str());
+    }
     GLuint s = src.empty() ? 0 : compile(GL_FRAGMENT_SHADER, src, "fragment");
     fp.shaders.emplace(key, s);
     return s;
