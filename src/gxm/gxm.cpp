@@ -1139,11 +1139,42 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
         }
     }
 
+    // DCRT_SKIP_VP / DCRT_SKIP_FP = hex program guid, DCRT_SKIP_NEVER=1
+    // (debugging): leave such draws out, to find one that faults the GPU.
+    static const uint32_t skip_vp = std::getenv("DCRT_SKIP_VP") ? std::strtoul(std::getenv("DCRT_SKIP_VP"), nullptr, 16) : 0;
+    static const uint32_t skip_fp = std::getenv("DCRT_SKIP_FP") ? std::strtoul(std::getenv("DCRT_SKIP_FP"), nullptr, 16) : 0;
+    static const bool skip_never = env_flag("DCRT_SKIP_NEVER");
+    if ((skip_vp && vp.program->binary_guid == skip_vp) || (skip_fp && fp.program->binary_guid == skip_fp)
+        || (skip_never && ctx->stencil_func == SCE_GXM_STENCIL_FUNC_NEVER))
+        return 0;
+
     g_draws++;
-    const size_t index_size = index_format == SCE_GXM_INDEX_FORMAT_U16 ? 2 : 4;
-    const size_t index_at = g_index_ring.push(indices, index_size * index_count, index_size);
-    glDrawElements(primitive_mode(prim), static_cast<GLsizei>(index_count),
-        index_size == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, reinterpret_cast<const void *>(index_at));
+    size_t index_size = index_format == SCE_GXM_INDEX_FORMAT_U16 ? 2 : 4;
+    GLenum mode = primitive_mode(prim);
+    const void *index_data = indices;
+    uint32_t count = index_count;
+    // Triangle fans become triangle lists (DCRT_FANS=1 keeps them): fans are
+    // the first suspect for the Mali DATA_INVALID_FAULT seen every frame.
+    static const bool native_fans = env_flag("DCRT_FANS");
+    static std::vector<uint32_t> fan;
+    if (mode == GL_TRIANGLE_FAN && !native_fans && index_count >= 3) {
+        fan.clear();
+        auto at = [&](uint32_t k) -> uint32_t {
+            return index_size == 2 ? static_cast<const uint16_t *>(indices)[k] : static_cast<const uint32_t *>(indices)[k];
+        };
+        for (uint32_t k = 1; k + 1 < index_count; k++) {
+            fan.push_back(at(0));
+            fan.push_back(at(k));
+            fan.push_back(at(k + 1));
+        }
+        mode = GL_TRIANGLES;
+        index_data = fan.data();
+        index_size = 4;
+        count = static_cast<uint32_t>(fan.size());
+    }
+    const size_t index_at = g_index_ring.push(index_data, index_size * count, index_size);
+    glDrawElements(mode, static_cast<GLsizei>(count), index_size == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT,
+        reinterpret_cast<const void *>(index_at));
 
     // DCRT_SPLIT_PASS=1 (debugging): end the render pass after every draw
     // by reading one pixel back, to tell driver batching problems apart.
