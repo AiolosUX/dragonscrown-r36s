@@ -290,6 +290,7 @@ uint32_t kmsg_check(const char *where) {
     return n;
 }
 extern "C" void gxm_kmsg_check(const char *where) { kmsg_check(where); }
+extern "C" void dc_reinstall_fault_handlers(const char *when);
 std::vector<struct Context *> g_contexts;
 bool g_readback = env_flag("DCRT_GXM_READBACK");
 bool g_rehash = !std::getenv("DCRT_TEX_REHASH") || env_flag("DCRT_TEX_REHASH");
@@ -1958,6 +1959,7 @@ static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, co
         double secs = std::chrono::duration<double>(now - last).count();
         last = now;
         kmsg_check("frame report");
+
         GXM_LOG("frame %u: %u scenes, %u draws since last report, %zu textures, %zu surfaces, %.1f fps, %u gpu faults seen\n",
             g_frame, g_scenes, g_draws, g_textures.size(), g_surfaces.size(),
             (g_frame > 3 && secs > 0) ? 60.0 / secs : 0.0, g_kmsg_faults);
@@ -1969,6 +1971,11 @@ static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, co
 }
 
 int gxm_present_surface(const void *base, uint32_t width, uint32_t height) {
+    if (g_frame <= 2 || g_frame % 300 == 0) {
+        char when[32];
+        std::snprintf(when, sizeof when, "frame %u", g_frame);
+        dc_reinstall_fault_handlers(when);
+    }
     if (!g_gl_ok)
         return 0;
     auto it = g_surfaces.find(gaddr(base));
