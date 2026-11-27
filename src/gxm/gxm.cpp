@@ -699,6 +699,15 @@ GLuint fragment_shader(FragmentProgram &fp, const Context &ctx) {
     static const bool fs_lod = env_flag("DCRT_FS_LOD");
     static const bool fs_nodiscard = env_flag("DCRT_FS_NODISCARD");
     static const bool fs_mediump = env_flag("DCRT_FS_MEDIUMP");
+    // The translator's frag_init() discards front or back faces when
+    // renderFragInfo asks; this renderer culls with glCullFace and leaves
+    // those flags 0, so the check is dead code. On the Mali-G52 driver
+    // (r1.g13p0) that discard ahead of a texture fetch makes the fragment job
+    // fail with DATA_INVALID_FAULT and the whole render pass is lost (runs
+    // 27-32), so it is taken out. DCRT_FS_FACE_DISCARD=1 keeps it.
+    static const bool keep_face_discard = env_flag("DCRT_FS_FACE_DISCARD");
+    if (!src.empty() && !keep_face_discard)
+        src = std::regex_replace(src, std::regex(R"(void frag_init\(\)\s*\{[\s\S]*?\n\})"), "void frag_init()\n{\n}");
     if (!src.empty()) {
         if (fs_lod)
             src = std::regex_replace(src, std::regex(R"(\btexture\((\w+), ([^;]*)\);)"), "textureLod($1, $2, 0.0);");
