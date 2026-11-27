@@ -271,8 +271,17 @@ struct Ring {
             pos = 0;
         }
         if (bytes) {
-            void *dst = glMapBufferRange(target, static_cast<GLintptr>(pos), static_cast<GLsizeiptr>(bytes),
-                GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
+            // DCRT_RING=sync maps without the unsynchronized bit and
+            // DCRT_RING=subdata uses glBufferSubData, to compare drivers.
+            static const int mode = [] {
+                const char *m = std::getenv("DCRT_RING");
+                if (m && !std::strcmp(m, "sync")) return 1;
+                if (m && !std::strcmp(m, "subdata")) return 2;
+                return 0;
+            }();
+            void *dst = mode == 2 ? nullptr
+                : glMapBufferRange(target, static_cast<GLintptr>(pos), static_cast<GLsizeiptr>(bytes),
+                      GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT | (mode == 0 ? GL_MAP_UNSYNCHRONIZED_BIT : 0));
             if (dst) {
                 std::memcpy(dst, data, bytes);
                 glUnmapBuffer(target);
@@ -1526,8 +1535,13 @@ static int hle_sceGxmEndScene(Context *ctx, const Notification *vertex_notify, c
     g_scenes++;
     if (ctx->target && g_readback)
         write_back(*ctx->target);
-    if (ctx->target)
-        glFlush(); // hand the scene to the GPU now
+    if (ctx->target) {
+        static const bool finish = env_flag("DCRT_GL_FINISH");
+        if (finish)
+            glFinish(); // debugging: wait for the scene to complete
+        else
+            glFlush(); // hand the scene to the GPU now
+    }
     if (ctx->gl_held)
         video_gl_release();
     ctx->gl_held = false;
