@@ -1619,6 +1619,15 @@ static int hle_sceGxmBeginScene(Context *ctx, uint32_t flags, const RenderTarget
     }
     glBindFramebuffer(GL_FRAMEBUFFER, ctx->target->fbo);
     g_scene_draws = 0;
+    // DCRT_CLEAR_COLOR=1 (debugging): start every scene from a cleared
+    // colour buffer instead of loading the surface.
+    static const bool clear_color = env_flag("DCRT_CLEAR_COLOR");
+    if (clear_color) {
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
     // A fresh depth/stencil buffer each scene unless the game asks to load it.
     if (!depth || !depth->force_load()) {
         glDisable(GL_SCISSOR_TEST);
