@@ -9,6 +9,7 @@
 #include <time.h>
 
 #include "hle.h"
+#include "video.h"
 
 static int hle_ok(void) { return 0; }
 
@@ -20,11 +21,17 @@ static int hle_sceCtrlReadBufferPositive(int port, uint8_t *pad, int count)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     uint64_t stamp = (uint64_t)ts.tv_sec * 1000000u + ts.tv_nsec / 1000u;
+    VideoPad st;
+    video_read_pad(&st);
     for (int i = 0; i < count; i++) {
         uint8_t *d = pad + 0x20 * i;
         memset(d, 0, 0x20);
         memcpy(d, &stamp, 8);
-        d[12] = d[13] = d[14] = d[15] = 0x80; /* sticks centred */
+        memcpy(d + 8, &st.buttons, 4);
+        d[12] = st.lx;
+        d[13] = st.ly;
+        d[14] = st.rx;
+        d[15] = st.ry;
     }
     return count;
 }
@@ -78,6 +85,14 @@ static int hle_sceDisplayWaitVblankStart(void)
     return 0;
 }
 
+/* SceDisplayFrameBuf: size, base, pitch, pixelformat, width, height. */
+static int hle_sceDisplaySetFrameBuf(const uint32_t *fb, int sync)
+{
+    if (fb && fb[1])
+        video_present((const void *)(uintptr_t)fb[1], fb[2], fb[4], fb[5], fb[3]);
+    return 0;
+}
+
 /* ---- app manager ------------------------------------------------------- */
 
 static int hle__sceAppMgrGetAppState(void *state, uint32_t size, uint32_t ver)
@@ -97,7 +112,7 @@ const HleNamed hle_misc_table[] = {
     HLE("SceRtcUser", sceRtcGetCurrentClockLocalTime),
     HLE("SceDisplay", sceDisplayWaitVblankStart),
     HLE_AS("SceDisplay", "sceDisplayWaitVblankStartCB", hle_sceDisplayWaitVblankStart),
-    HLE_AS("SceDisplayUser", "sceDisplaySetFrameBuf", hle_ok),
+    HLE("SceDisplayUser", sceDisplaySetFrameBuf),
     HLE("SceAppMgrUser", _sceAppMgrGetAppState),
 };
 const unsigned hle_misc_count = sizeof(hle_misc_table) / sizeof(hle_misc_table[0]);

@@ -1,0 +1,350 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#define _GNU_SOURCE
+#include "video.h"
+
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <GLES2/gl2.h>
+#include <SDL.h>
+
+/* ---- dynamically loaded SDL2 ------------------------------------------ */
+
+#define SDL_FUNCS(X)                                                        \
+    X(int, SDL_Init, (Uint32))                                              \
+    X(const char *, SDL_GetError, (void))                                   \
+    X(SDL_Window *, SDL_CreateWindow, (const char *, int, int, int, int, Uint32)) \
+    X(int, SDL_GL_SetAttribute, (SDL_GLattr, int))                          \
+    X(SDL_GLContext, SDL_GL_CreateContext, (SDL_Window *))                  \
+    X(int, SDL_GL_MakeCurrent, (SDL_Window *, SDL_GLContext))               \
+    X(void *, SDL_GL_GetProcAddress, (const char *))                        \
+    X(int, SDL_GL_SetSwapInterval, (int))                                   \
+    X(void, SDL_GL_SwapWindow, (SDL_Window *))                              \
+    X(void, SDL_GL_GetDrawableSize, (SDL_Window *, int *, int *))           \
+    X(int, SDL_ShowCursor, (int))                                           \
+    X(int, SDL_PollEvent, (SDL_Event *))                                    \
+    X(int, SDL_NumJoysticks, (void))                                        \
+    X(SDL_bool, SDL_IsGameController, (int))                                \
+    X(SDL_GameController *, SDL_GameControllerOpen, (int))                  \
+    X(Uint8, SDL_GameControllerGetButton, (SDL_GameController *, SDL_GameControllerButton)) \
+    X(Sint16, SDL_GameControllerGetAxis, (SDL_GameController *, SDL_GameControllerAxis)) \
+    X(int, SDL_GameControllerAddMappingsFromRW, (SDL_RWops *, int))         \
+    X(SDL_RWops *, SDL_RWFromFile, (const char *, const char *))            \
+    X(const Uint8 *, SDL_GetKeyboardState, (int *))
+
+#define X(ret, name, args) static ret(*p_##name) args;
+SDL_FUNCS(X)
+#undef X
+
+#define GL_FUNCS(X)                                                         \
+    X(void, glGenTextures, (GLsizei, GLuint *))                             \
+    X(void, glBindTexture, (GLenum, GLuint))                                \
+    X(void, glTexParameteri, (GLenum, GLenum, GLint))                       \
+    X(void, glTexImage2D, (GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *)) \
+    X(void, glTexSubImage2D, (GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *)) \
+    X(void, glPixelStorei, (GLenum, GLint))                                 \
+    X(GLuint, glCreateShader, (GLenum))                                     \
+    X(void, glShaderSource, (GLuint, GLsizei, const GLchar *const *, const GLint *)) \
+    X(void, glCompileShader, (GLuint))                                      \
+    X(void, glGetShaderiv, (GLuint, GLenum, GLint *))                       \
+    X(void, glGetShaderInfoLog, (GLuint, GLsizei, GLsizei *, GLchar *))     \
+    X(GLuint, glCreateProgram, (void))                                      \
+    X(void, glAttachShader, (GLuint, GLuint))                               \
+    X(void, glBindAttribLocation, (GLuint, GLuint, const GLchar *))         \
+    X(void, glLinkProgram, (GLuint))                                        \
+    X(void, glUseProgram, (GLuint))                                         \
+    X(GLint, glGetUniformLocation, (GLuint, const GLchar *))                \
+    X(void, glUniform1i, (GLint, GLint))                                    \
+    X(void, glVertexAttribPointer, (GLuint, GLint, GLenum, GLboolean, GLsizei, const void *)) \
+    X(void, glEnableVertexAttribArray, (GLuint))                            \
+    X(void, glBindBuffer, (GLenum, GLuint))                                 \
+    X(void, glBindFramebuffer, (GLenum, GLuint))                            \
+    X(void, glViewport, (GLint, GLint, GLsizei, GLsizei))                   \
+    X(void, glClearColor, (GLfloat, GLfloat, GLfloat, GLfloat))             \
+    X(void, glClear, (GLbitfield))                                          \
+    X(void, glDisable, (GLenum))                                            \
+    X(void, glDrawArrays, (GLenum, GLint, GLsizei))                         \
+    X(void, glActiveTexture, (GLenum))
+
+#define X(ret, name, args) static ret(GL_APIENTRY *p_##name) args;
+GL_FUNCS(X)
+#undef X
+
+/* ---- state ------------------------------------------------------------- */
+
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_tried, g_active;
+static SDL_Window *g_window;
+static SDL_GLContext g_ctx;
+static SDL_GameController *g_pad;
+static GLuint g_tex, g_prog;
+static uint32_t g_tex_w, g_tex_h;
+static VideoPad g_state = {0, 128, 128, 128, 128};
+
+static int load_sdl(void)
+{
+    const char *names[] = {"libSDL2-2.0.so.0", "libSDL2.so", NULL};
+    void *h = NULL;
+    for (int i = 0; names[i] && !h; i++)
+        h = dlopen(names[i], RTLD_NOW | RTLD_GLOBAL);
+    if (!h) {
+        fprintf(stderr, "[dcrt] video: SDL2 not found (%s), running headless\n", dlerror());
+        return -1;
+    }
+#define X(ret, name, args)                                                  \
+    if (!(p_##name = (ret(*) args)dlsym(h, #name))) {                       \
+        fprintf(stderr, "[dcrt] video: SDL2 lacks %s\n", #name);            \
+        return -1;                                                          \
+    }
+    SDL_FUNCS(X)
+#undef X
+    return 0;
+}
+
+static int load_gl(void)
+{
+#define X(ret, name, args)                                                  \
+    if (!(p_##name = (ret(GL_APIENTRY *) args)p_SDL_GL_GetProcAddress(#name))) { \
+        fprintf(stderr, "[dcrt] video: GL lacks %s\n", #name);              \
+        return -1;                                                          \
+    }
+    GL_FUNCS(X)
+#undef X
+    return 0;
+}
+
+static GLuint compile(GLenum type, const char *src)
+{
+    GLuint s = p_glCreateShader(type);
+    p_glShaderSource(s, 1, &src, NULL);
+    p_glCompileShader(s);
+    GLint ok = 0;
+    p_glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[512];
+        p_glGetShaderInfoLog(s, sizeof(log), NULL, log);
+        fprintf(stderr, "[dcrt] video: shader error: %s\n", log);
+    }
+    return s;
+}
+
+static const char *k_vs =
+    "attribute vec2 pos;\n"
+    "varying vec2 uv;\n"
+    "void main() { uv = vec2(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5);\n"
+    "  gl_Position = vec4(pos, 0.0, 1.0); }\n";
+static const char *k_fs =
+    "precision mediump float;\n"
+    "varying vec2 uv;\n"
+    "uniform sampler2D tex;\n"
+    "void main() { gl_FragColor = vec4(texture2D(tex, uv).rgb, 1.0); }\n";
+
+static void open_controller(void)
+{
+    const char *db = getenv("DCRT_GAMECONTROLLERDB");
+    if (db)
+        p_SDL_GameControllerAddMappingsFromRW(p_SDL_RWFromFile(db, "rb"), 1);
+    for (int i = 0; i < p_SDL_NumJoysticks() && !g_pad; i++)
+        if (p_SDL_IsGameController(i))
+            g_pad = p_SDL_GameControllerOpen(i);
+    fprintf(stderr, "[dcrt] video: %s\n", g_pad ? "controller opened" : "no controller found");
+}
+
+int video_init(void)
+{
+    pthread_mutex_lock(&g_lock);
+    if (g_tried) {
+        pthread_mutex_unlock(&g_lock);
+        return g_active ? 0 : -1;
+    }
+    g_tried = 1;
+    const char *hl = getenv("DCRT_HEADLESS");
+    if ((hl && *hl == '1') || load_sdl()) {
+        pthread_mutex_unlock(&g_lock);
+        return -1;
+    }
+    if (p_SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK)) {
+        fprintf(stderr, "[dcrt] video: SDL_Init failed: %s\n", p_SDL_GetError());
+        pthread_mutex_unlock(&g_lock);
+        return -1;
+    }
+    p_SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+    p_SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+    p_SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    p_SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    g_window = p_SDL_CreateWindow("Dragon's Crown", SDL_WINDOWPOS_UNDEFINED,
+                                  SDL_WINDOWPOS_UNDEFINED, 960, 544,
+                                  SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN_DESKTOP);
+    if (!g_window || !(g_ctx = p_SDL_GL_CreateContext(g_window)) || load_gl()) {
+        fprintf(stderr, "[dcrt] video: window/GL setup failed: %s\n", p_SDL_GetError());
+        pthread_mutex_unlock(&g_lock);
+        return -1;
+    }
+    p_SDL_GL_SetSwapInterval(0); /* the game paces itself on vblank */
+    p_SDL_ShowCursor(0);
+
+    g_prog = p_glCreateProgram();
+    p_glAttachShader(g_prog, compile(GL_VERTEX_SHADER, k_vs));
+    p_glAttachShader(g_prog, compile(GL_FRAGMENT_SHADER, k_fs));
+    p_glBindAttribLocation(g_prog, 0, "pos");
+    p_glLinkProgram(g_prog);
+    p_glGenTextures(1, &g_tex);
+    p_glBindTexture(GL_TEXTURE_2D, g_tex);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    int w, h;
+    p_SDL_GL_GetDrawableSize(g_window, &w, &h);
+    fprintf(stderr, "[dcrt] video: window %dx%d, OpenGL ES 2\n", w, h);
+    open_controller();
+    g_active = 1;
+    pthread_mutex_unlock(&g_lock);
+    return 0;
+}
+
+int video_active(void) { return g_active; }
+
+/* ---- input ------------------------------------------------------------- */
+
+#define B_SELECT 0x0001
+#define B_L3 0x0002
+#define B_R3 0x0004
+#define B_START 0x0008
+#define B_UP 0x0010
+#define B_RIGHT 0x0020
+#define B_DOWN 0x0040
+#define B_LEFT 0x0080
+#define B_L 0x0100
+#define B_R 0x0200
+#define B_TRIANGLE 0x1000
+#define B_CIRCLE 0x2000
+#define B_CROSS 0x4000
+#define B_SQUARE 0x8000
+
+static uint8_t axis8(Sint16 v) { return (uint8_t)((v + 32768) >> 8); }
+
+/* Must run with g_lock held. */
+static void pump(void)
+{
+    SDL_Event e;
+    while (p_SDL_PollEvent(&e)) {
+        if (e.type == SDL_QUIT)
+            exit(0);
+        if (e.type == SDL_CONTROLLERDEVICEADDED && !g_pad)
+            g_pad = p_SDL_GameControllerOpen(e.cdevice.which);
+    }
+    uint32_t b = 0;
+    VideoPad s = {0, 128, 128, 128, 128};
+    if (g_pad) {
+        static const struct { SDL_GameControllerButton sdl; uint32_t vita; } map[] = {
+            {SDL_CONTROLLER_BUTTON_A, B_CROSS},     {SDL_CONTROLLER_BUTTON_B, B_CIRCLE},
+            {SDL_CONTROLLER_BUTTON_X, B_SQUARE},    {SDL_CONTROLLER_BUTTON_Y, B_TRIANGLE},
+            {SDL_CONTROLLER_BUTTON_BACK, B_SELECT}, {SDL_CONTROLLER_BUTTON_START, B_START},
+            {SDL_CONTROLLER_BUTTON_LEFTSHOULDER, B_L},
+            {SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, B_R},
+            {SDL_CONTROLLER_BUTTON_LEFTSTICK, B_L3}, {SDL_CONTROLLER_BUTTON_RIGHTSTICK, B_R3},
+            {SDL_CONTROLLER_BUTTON_DPAD_UP, B_UP},  {SDL_CONTROLLER_BUTTON_DPAD_DOWN, B_DOWN},
+            {SDL_CONTROLLER_BUTTON_DPAD_LEFT, B_LEFT},
+            {SDL_CONTROLLER_BUTTON_DPAD_RIGHT, B_RIGHT},
+        };
+        for (unsigned i = 0; i < sizeof(map) / sizeof(map[0]); i++)
+            if (p_SDL_GameControllerGetButton(g_pad, map[i].sdl))
+                b |= map[i].vita;
+        s.lx = axis8(p_SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_LEFTX));
+        s.ly = axis8(p_SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_LEFTY));
+        s.rx = axis8(p_SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_RIGHTX));
+        s.ry = axis8(p_SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_RIGHTY));
+    }
+    const Uint8 *k = p_SDL_GetKeyboardState(NULL);
+    if (k) {
+        static const struct { SDL_Scancode sc; uint32_t vita; } keys[] = {
+            {SDL_SCANCODE_X, B_CROSS},   {SDL_SCANCODE_C, B_CIRCLE},
+            {SDL_SCANCODE_Z, B_SQUARE},  {SDL_SCANCODE_S, B_TRIANGLE},
+            {SDL_SCANCODE_RETURN, B_START}, {SDL_SCANCODE_BACKSPACE, B_SELECT},
+            {SDL_SCANCODE_Q, B_L},       {SDL_SCANCODE_W, B_R},
+            {SDL_SCANCODE_UP, B_UP},     {SDL_SCANCODE_DOWN, B_DOWN},
+            {SDL_SCANCODE_LEFT, B_LEFT}, {SDL_SCANCODE_RIGHT, B_RIGHT},
+        };
+        for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+            if (k[keys[i].sc])
+                b |= keys[i].vita;
+    }
+    s.buttons = b;
+    g_state = s;
+    /* Select + Start held together quits, the usual handheld convention. */
+    if ((b & (B_SELECT | B_START)) == (B_SELECT | B_START) && getenv("DCRT_NO_QUIT_COMBO") == NULL) {
+        fprintf(stderr, "[dcrt] Select+Start: quitting\n");
+        exit(0);
+    }
+}
+
+void video_read_pad(VideoPad *pad)
+{
+    pthread_mutex_lock(&g_lock);
+    if (g_active)
+        pump();
+    *pad = g_state;
+    pthread_mutex_unlock(&g_lock);
+}
+
+/* ---- presentation ------------------------------------------------------ */
+
+void video_present(const void *base, uint32_t pitch, uint32_t width,
+                   uint32_t height, uint32_t format)
+{
+    if (!g_active || !base || !width || !height)
+        return;
+    pthread_mutex_lock(&g_lock);
+    /* The context follows whichever thread presents. */
+    p_SDL_GL_MakeCurrent(g_window, g_ctx);
+    p_glBindTexture(GL_TEXTURE_2D, g_tex);
+    if (width != g_tex_w || height != g_tex_h) {
+        p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)width, (GLsizei)height, 0,
+                       GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        g_tex_w = width;
+        g_tex_h = height;
+    }
+    /* GLES 2 has no row length, so upload row by row when padded. */
+    if (format == 0) {
+        p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        if (pitch == width) {
+            p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)width, (GLsizei)height,
+                              GL_RGBA, GL_UNSIGNED_BYTE, base);
+        } else {
+            for (uint32_t y = 0; y < height; y++)
+                p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, (GLint)y, (GLsizei)width, 1, GL_RGBA,
+                                  GL_UNSIGNED_BYTE, (const uint8_t *)base + 4u * pitch * y);
+        }
+    }
+    int w, h;
+    p_SDL_GL_GetDrawableSize(g_window, &w, &h);
+    /* Letterbox the 960x544 image into the screen, keeping its shape. */
+    int vw = w, vh = (int)((int64_t)w * height / width);
+    if (vh > h) {
+        vh = h;
+        vw = (int)((int64_t)h * width / height);
+    }
+    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    p_glViewport(0, 0, w, h);
+    p_glClearColor(0, 0, 0, 1);
+    p_glClear(GL_COLOR_BUFFER_BIT);
+    p_glViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
+    p_glDisable(GL_BLEND);
+    p_glDisable(GL_DEPTH_TEST);
+    p_glDisable(GL_SCISSOR_TEST);
+    p_glUseProgram(g_prog);
+    p_glUniform1i(p_glGetUniformLocation(g_prog, "tex"), 0);
+    p_glActiveTexture(GL_TEXTURE0);
+    p_glBindBuffer(GL_ARRAY_BUFFER, 0);
+    static const float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+    p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
+    p_glEnableVertexAttribArray(0);
+    p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    p_SDL_GL_SwapWindow(g_window);
+    pump();
+    pthread_mutex_unlock(&g_lock);
+}

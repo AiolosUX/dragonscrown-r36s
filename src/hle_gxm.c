@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "hle.h"
+#include "video.h"
 
 typedef void (*DisplayCb)(const void *data);
 static DisplayCb g_display_cb;
@@ -19,6 +20,7 @@ static int hle_sceGxmInitialize(const uint32_t *params)
 {
     if (params)
         g_display_cb = (DisplayCb)(uintptr_t)params[2];
+    video_init();
     return 0;
 }
 
