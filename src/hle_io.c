@@ -85,9 +85,19 @@ static int hle_sceIoOpen(const char *path, int flags, int mode)
 
 static int hle_sceIoClose(int fd) { return close(fd) ? SCE_ERRNO(errno) : 0; }
 
+static int trace_reads(void)
+{
+    static int left = -1;
+    if (left < 0)
+        left = getenv("DCRT_TRACE_IO") ? 40 : 0;
+    return left > 0 ? left-- : 0;
+}
+
 static int hle_sceIoRead(int fd, void *buf, uint32_t size)
 {
     ssize_t n = read(fd, buf, size);
+    if (trace_reads())
+        fprintf(stderr, "[dcrt] io: read fd %d size %u -> %d\n", fd, size, (int)n);
     return n < 0 ? SCE_ERRNO(errno) : (int)n;
 }
 
@@ -100,6 +110,8 @@ static int hle_sceIoWrite(int fd, const void *buf, uint32_t size)
 static int hle_sceIoPread(int fd, void *buf, uint32_t size, int64_t off)
 {
     ssize_t n = pread(fd, buf, size, (off_t)off);
+    if (trace_reads())
+        fprintf(stderr, "[dcrt] io: pread fd %d size %u off %lld -> %d\n", fd, size, (long long)off, (int)n);
     return n < 0 ? SCE_ERRNO(errno) : (int)n;
 }
 
@@ -107,6 +119,20 @@ static int64_t hle_sceIoLseek(int fd, int64_t off, int whence)
 {
     off_t r = lseek(fd, (off_t)off, whence);
     return r < 0 ? (int64_t)SCE_ERRNO(errno) : (int64_t)r;
+}
+
+static int hle_ok(void) { return 0; }
+
+/* Save slots are recorded as savedata0:sce_sys/dcrt_slotN (written once
+ * sceAppUtilSaveDataDataSave is implemented). A missing slot is reported
+ * as SCE_APPUTIL_ERROR_SAVEDATA_SLOT_NOT_FOUND, as on a first boot. */
+static int hle_sceAppUtilSaveDataSlotGetParam(unsigned slot, void *param, const void *mount_point)
+{
+    char vita[64], host[1024];
+    snprintf(vita, sizeof(vita), "savedata0:sce_sys/dcrt_slot%u", slot);
+    if (map_path(vita, host, sizeof(host)) || access(host, F_OK))
+        return (int)0x80100820;
+    return 0;
 }
 
 static void to_datetime(uint8_t *dst, time_t t)
@@ -150,6 +176,9 @@ static int hle_sceIoRemove(const char *path)
 
 const HleNamed hle_io_table[] = {
     HLE("SceLibKernel", sceIoOpen),
+    HLE("SceAppUtil", sceAppUtilSaveDataSlotGetParam),
+    HLE_AS("SceAppUtil", "sceAppUtilDrmOpen", hle_ok),
+    HLE_AS("SceAppUtil", "sceAppUtilDrmClose", hle_ok),
     HLE("SceIofilemgr", sceIoClose),
     HLE("SceIofilemgr", sceIoRead),
     HLE("SceIofilemgr", sceIoWrite),
