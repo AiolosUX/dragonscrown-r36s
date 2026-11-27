@@ -22,3 +22,15 @@ const char *nid_lookup(const char *library, uint32_t nid)
     }
     return any;
 }
+
+uint32_t nid_find(const char *library, const char *name, int *found)
+{
+    for (unsigned i = 0; i < nid_db_count; i++)
+        if (strcmp(nid_db[i].name, name) == 0 &&
+            strcmp(nid_db[i].library, library) == 0) {
+            *found = 1;
+            return nid_db[i].nid;
+        }
+    *found = 0;
+    return 0;
+}
