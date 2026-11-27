@@ -26,6 +26,7 @@
     X(PFNGLACTIVETEXTUREPROC, glActiveTexture)                             \
     X(PFNGLTEXIMAGE2DPROC, glTexImage2D)                                   \
     X(PFNGLTEXPARAMETERIPROC, glTexParameteri)                             \
+    X(PFNGLGETTEXPARAMETERIVPROC, glGetTexParameteriv)                     \
     X(PFNGLPIXELSTOREIPROC, glPixelStorei)                                 \
     X(PFNGLGENFRAMEBUFFERSPROC, glGenFramebuffers)                         \
     X(PFNGLDELETEFRAMEBUFFERSPROC, glDeleteFramebuffers)                   \
