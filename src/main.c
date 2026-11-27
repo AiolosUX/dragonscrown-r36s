@@ -7,6 +7,7 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <sys/syscall.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -124,6 +125,13 @@ static void on_fault(int sig, siginfo_t *si, void *ctx)
             unsigned long pc = mc->arm_pc & ~15ul;
             dump_mem("code", pc - 0x200, 0x240);
         }
+    }
+    {
+        extern void dc_dump_recent_calls(void);
+        n = snprintf(buf, sizeof(buf), "[dcrt] crashing thread %ld\n", (long)syscall(SYS_gettid));
+        if (n > 0)
+            (void)!write(2, buf, (size_t)n);
+        dc_dump_recent_calls();
     }
     if (g_crash_dump) {
         dump_reg_targets(mc);

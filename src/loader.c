@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <sys/syscall.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -129,9 +130,44 @@ static void *hle_stats_thread(void *arg)
     return NULL;
 }
 
+/* DCRT_TRACE_LAST=1 (or any tracing): remember the last 32 import calls
+ * so a crash report can list them. */
+#define RECENT_CALLS 32
+static struct { uint32_t index, r[4], lr, tid; } g_recent[RECENT_CALLS];
+static unsigned g_recent_at;
+
+void dc_dump_recent_calls(void)
+{
+    if (!g_route)
+        return;
+    unsigned end = __atomic_load_n(&g_recent_at, __ATOMIC_RELAXED);
+    unsigned start = end > RECENT_CALLS ? end - RECENT_CALLS : 0;
+    char buf[256];
+    for (unsigned k = start; k < end; k++) {
+        const ImportInfo *ii = &g_imports[g_recent[k % RECENT_CALLS].index];
+        int n = snprintf(buf, sizeof(buf), "[dcrt] recent call %u: %s::%s r0=%#x r1=%#x r2=%#x r3=%#x lr=%#x tid %u\n",
+                         k, ii->library, ii->name ? ii->name : "?", g_recent[k % RECENT_CALLS].r[0],
+                         g_recent[k % RECENT_CALLS].r[1], g_recent[k % RECENT_CALLS].r[2],
+                         g_recent[k % RECENT_CALLS].r[3], g_recent[k % RECENT_CALLS].lr,
+                         g_recent[k % RECENT_CALLS].tid);
+        if (n > 0)
+            (void)!write(2, buf, (size_t)n);
+    }
+}
+
 HleFunc dc_trace_dispatch(uint32_t index, const uint32_t *regs)
 {
     ImportInfo *ii = &g_imports[index];
+    {
+        unsigned k = __atomic_fetch_add(&g_recent_at, 1, __ATOMIC_RELAXED) % RECENT_CALLS;
+        g_recent[k].index = index;
+        g_recent[k].r[0] = regs[0];
+        g_recent[k].r[1] = regs[1];
+        g_recent[k].r[2] = regs[2];
+        g_recent[k].r[3] = regs[3];
+        g_recent[k].lr = regs[5];
+        g_recent[k].tid = (uint32_t)syscall(SYS_gettid);
+    }
     unsigned calls = __atomic_add_fetch(&ii->calls, 1, __ATOMIC_RELAXED);
     if (calls <= g_trace_max)
         fprintf(stderr, "[dcrt] call %s::%s r0=%#x r1=%#x r2=%#x r3=%#x lr=%#x%s\n",
@@ -240,6 +276,9 @@ int loader_map(const VitaModule *m, LoadedModule *out, char *err,
     const char *st = getenv("DCRT_HLE_STATS");
     int stats = st && *st && *st != '0';
     if (stats)
+        g_route = 1;
+    const char *tl = getenv("DCRT_TRACE_LAST");
+    if (tl && *tl && *tl != '0')
         g_route = 1;
     unsigned idx = 0;
     for (uint32_t i = 0; i < m->num_imports; i++) {
