@@ -35,6 +35,9 @@ typedef struct {
 int loader_map(const VitaModule *m, LoadedModule *out, char *err,
                unsigned errlen);
 
+/* Returns addr with bit 0 set when the code there is Thumb. */
+uint32_t loader_entry_address(uint32_t addr, const char **mode);
+
 /* Calls module_start(args, argp) on the current thread. */
 int loader_call_start(const VitaModule *m, uint32_t args, void *argp);
 
