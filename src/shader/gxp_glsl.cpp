@@ -23,9 +23,12 @@ extern "C" char *dc_gxp_to_glsl(const void *gxp_program, const char *name,
 {
     const auto &program = *static_cast<const SceGxmProgram *>(gxp_program);
 
-    // A plain OpenGL ES 3 device: no shader interlock, texture barrier or
-    // framebuffer fetch, so blending stays fixed-function.
+    // An OpenGL ES 3 device: no shader interlock or texture barrier.
+    // Framebuffer fetch (Mali, Adreno, PowerVR) lets fragment programs that
+    // blend in the shader read the colour already in the surface; without it
+    // they blend against black.
     FeatureState features{};
+    features.direct_fragcolor = h && h->framebuffer_fetch;
     features.spirv_shader = false;
     features.support_unknown_format = false;
     features.support_rgb_attributes = true;

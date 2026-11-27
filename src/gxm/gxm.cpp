@@ -233,6 +233,7 @@ struct Context {
 // ---- GL resources ----------------------------------------------------------
 
 bool g_gl_tried, g_gl_ok;
+bool g_fb_fetch; // GL_EXT_shader_framebuffer_fetch
 GLint g_ubo_align = 256;
 uint32_t g_frame;
 uint32_t g_draws, g_scenes; // since the last stats line
@@ -548,6 +549,7 @@ GLuint vertex_shader(VertexProgram &vp) {
 
 GLuint fragment_shader(FragmentProgram &fp, const Context &ctx) {
     DcShaderHints hints{};
+    hints.framebuffer_fetch = g_fb_fetch;
     hints.color_format = ctx.has_color ? ctx.color.colorFormat : SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR;
     uint64_t key = 1469598103934665603ull ^ hints.color_format;
     for (int i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; i++) {
@@ -695,8 +697,12 @@ bool gl_ready() {
             GLint vssbo = 0, maxubo = 0;
             glGetIntegerv(GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS, &vssbo);
             glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &maxubo);
-            GXM_LOG("renderer ready (UBO align %d, max UBO %d bytes, vertex SSBOs %d)\n",
-                g_ubo_align, maxubo, vssbo);
+            const char *ext = reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS));
+            const char *want_fetch = std::getenv("DCRT_FB_FETCH");
+            g_fb_fetch = ext && std::strstr(ext, "GL_EXT_shader_framebuffer_fetch")
+                && !(want_fetch && want_fetch[0] == '0');
+            GXM_LOG("renderer ready (UBO align %d, max UBO %d bytes, vertex SSBOs %d, framebuffer fetch %s)\n",
+                g_ubo_align, maxubo, vssbo, g_fb_fetch ? "yes" : "no");
         }
     }
     return g_gl_ok;
