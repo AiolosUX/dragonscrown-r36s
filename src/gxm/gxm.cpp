@@ -237,6 +237,7 @@ bool g_fb_fetch; // GL_EXT_shader_framebuffer_fetch
 GLint g_ubo_align = 256;
 uint32_t g_frame;
 uint32_t g_draws, g_scenes; // since the last stats line
+uint32_t g_scene_draws; // draws in the current scene
 bool g_readback = env_flag("DCRT_GXM_READBACK");
 bool g_rehash = !std::getenv("DCRT_TEX_REHASH") || env_flag("DCRT_TEX_REHASH");
 
@@ -1100,8 +1101,23 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
 
     // DCRT_SPLIT_PASS=1 (debugging): end the render pass after every draw
     // by reading one pixel back, to tell driver batching problems apart.
+    // DCRT_SPLIT_AFTER=1,3 does the same only after those draws (counted
+    // from 1 in each scene).
     static const bool split_pass = env_flag("DCRT_SPLIT_PASS");
-    if (split_pass) {
+    static const uint64_t split_after = [] {
+        uint64_t bits = 0;
+        const char *v = std::getenv("DCRT_SPLIT_AFTER");
+        for (const char *p = v; p && *p;) {
+            char *end;
+            unsigned long n = std::strtoul(p, &end, 10);
+            if (end == p) break;
+            if (n >= 1 && n <= 64) bits |= 1ull << (n - 1);
+            p = *end ? end + 1 : end;
+        }
+        return bits;
+    }();
+    ++g_scene_draws;
+    if (split_pass || (g_scene_draws <= 64 && (split_after >> (g_scene_draws - 1)) & 1)) {
         uint8_t one[4];
         glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, one);
     }
@@ -1537,6 +1553,7 @@ static int hle_sceGxmBeginScene(Context *ctx, uint32_t flags, const RenderTarget
         ctx->target = get_surface(key, rt->width, rt->height, rt->width, SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR);
     }
     glBindFramebuffer(GL_FRAMEBUFFER, ctx->target->fbo);
+    g_scene_draws = 0;
     // A fresh depth/stencil buffer each scene unless the game asks to load it.
     if (!depth || !depth->force_load()) {
         glDisable(GL_SCISSOR_TEST);
