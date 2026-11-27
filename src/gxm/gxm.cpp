@@ -239,6 +239,7 @@ GLint g_ubo_align = 256;
 uint32_t g_frame;
 uint32_t g_draws, g_scenes; // since the last stats line
 uint32_t g_scene_draws; // draws in the current scene
+std::vector<struct Context *> g_contexts;
 bool g_readback = env_flag("DCRT_GXM_READBACK");
 bool g_rehash = !std::getenv("DCRT_TEX_REHASH") || env_flag("DCRT_TEX_REHASH");
 
@@ -807,6 +808,9 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     if (!program)
         return 0;
     glUseProgram(program);
+    // Presenting a frame binds the window's framebuffer; the game can queue
+    // a flip while a scene is open, so always draw into the scene's surface.
+    glBindFramebuffer(GL_FRAMEBUFFER, target->fbo);
 
     // Uniforms: one buffer per stage holding every uniform block, binding 0
     // (vertex) and 1 (fragment). Only the default block is fed by this game.
@@ -1237,10 +1241,12 @@ static int hle_sceGxmCreateContext(const void *params, Context **ctx) {
     if (!ctx)
         return ERR_INVALID_POINTER;
     *ctx = new Context();
+    g_contexts.push_back(*ctx);
     return 0;
 }
 
 static int hle_sceGxmDestroyContext(Context *ctx) {
+    g_contexts.erase(std::remove(g_contexts.begin(), g_contexts.end(), ctx), g_contexts.end());
     delete ctx;
     return 0;
 }
@@ -1714,6 +1720,16 @@ static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, co
     static const long slow_ms = std::getenv("DCRT_SLOW_FRAME") ? std::atol(std::getenv("DCRT_SLOW_FRAME")) : 0;
     if (slow_ms > 0)
         std::this_thread::sleep_for(std::chrono::milliseconds(slow_ms));
+    {
+        static int mid_scene_logged;
+        bool mid = false;
+        for (Context *c : g_contexts)
+            mid |= c->in_scene;
+        if (mid && mid_scene_logged < 3) {
+            mid_scene_logged++;
+            GXM_LOG("display queue entry while a scene is open (frame %u)\n", g_frame);
+        }
+    }
     g_vertex_ring.frame_done(g_frame);
     g_index_ring.frame_done(g_frame);
     g_uniform_ring.frame_done(g_frame);
