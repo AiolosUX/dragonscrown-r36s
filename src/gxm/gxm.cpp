@@ -1163,7 +1163,19 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
         return bits;
     }();
     ++g_scene_draws;
-    if (split_pass || (g_scene_draws <= 64 && (split_after >> (g_scene_draws - 1)) & 1)) {
+    // DCRT_PER_DRAW=flush|finish does glFlush/glFinish after every draw
+    // instead of the one-pixel read.
+    static const int per_draw = [] {
+        const char *v = std::getenv("DCRT_PER_DRAW");
+        if (v && !std::strcmp(v, "flush")) return 1;
+        if (v && !std::strcmp(v, "finish")) return 2;
+        return 0;
+    }();
+    if (per_draw == 1)
+        glFlush();
+    else if (per_draw == 2)
+        glFinish();
+    else if (split_pass || (g_scene_draws <= 64 && (split_after >> (g_scene_draws - 1)) & 1)) {
         uint8_t one[4];
         glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, one);
     }
