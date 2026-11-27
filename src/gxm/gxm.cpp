@@ -548,6 +548,24 @@ uint64_t hash_memory(const void *data, size_t size) {
 // Binds texture unit `unit` to the GL picture of a GXM texture.
 void bind_texture(GLuint unit, const SceGxmTexture &t, const Surface *current_target) {
     glActiveTexture(GL_TEXTURE0 + unit);
+    // DCRT_TEX_DUMMY=1 (debugging): bind a 1x1 white RGBA8 texture instead,
+    // to tell a bad texture object apart from bad sampling in the shader.
+    static const bool tex_dummy = env_flag("DCRT_TEX_DUMMY");
+    if (tex_dummy) {
+        static GLuint dummy;
+        if (!dummy) {
+            const uint32_t white = 0xFFFFFFFFu;
+            glGenTextures(1, &dummy);
+            glBindTexture(GL_TEXTURE_2D, dummy);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &white);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        }
+        glBindTexture(GL_TEXTURE_2D, dummy);
+        return;
+    }
+    static const bool no_swizzle = env_flag("DCRT_TEX_NOSWIZZLE");
     const uint32_t address = t.data_addr << 2;
     const SceGxmTextureFormat format = gxm::get_format(t);
 
@@ -556,7 +574,8 @@ void bind_texture(GLuint unit, const SceGxmTexture &t, const Surface *current_ta
     if (surface != g_surfaces.end() && &surface->second != current_target && surface->second.texture) {
         glBindTexture(GL_TEXTURE_2D, surface->second.texture);
         dcgxm::apply_sampler_state(t, GL_TEXTURE_2D);
-        dcgxm::apply_swizzle(format, GL_TEXTURE_2D);
+        if (!no_swizzle)
+            dcgxm::apply_swizzle(format, GL_TEXTURE_2D);
         return;
     }
 
@@ -582,14 +601,23 @@ void bind_texture(GLuint unit, const SceGxmTexture &t, const Surface *current_ta
         const uint64_t h = hash_memory(gptr<const void>(address), e.size);
         if (h != e.hash || upload) {
             e.hash = h;
+            while (glGetError() != GL_NO_ERROR) {}
             e.ok = dcgxm::upload_texture(t);
-            if (g_trace)
-                GXM_LOG("texture %#x %ux%u format %#x type %#x: %s\n", address, gxm::get_width(t),
-                    gxm::get_height(t), format, t.texture_type(), e.ok ? "uploaded" : "failed");
+            if (g_trace) {
+                const GLenum err = glGetError();
+                GLint maxl = -1;
+                glGetTexParameteriv(e.target, GL_TEXTURE_MAX_LEVEL, &maxl);
+                GXM_LOG("texture %#x %ux%u format %#x type %#x mips %u (max level %d) words %08x %08x %08x %08x: %s, gl error %#x\n",
+                    address, gxm::get_width(t), gxm::get_height(t), format, t.texture_type(), t.true_mip_count(), maxl,
+                    reinterpret_cast<const uint32_t *>(&t)[0], reinterpret_cast<const uint32_t *>(&t)[1],
+                    reinterpret_cast<const uint32_t *>(&t)[2], reinterpret_cast<const uint32_t *>(&t)[3],
+                    e.ok ? "uploaded" : "failed", err);
+            }
         }
     }
     dcgxm::apply_sampler_state(t, e.target);
-    dcgxm::apply_swizzle(format, e.target);
+    if (!no_swizzle)
+        dcgxm::apply_swizzle(format, e.target);
 }
 
 // ---- shaders ---------------------------------------------------------------
