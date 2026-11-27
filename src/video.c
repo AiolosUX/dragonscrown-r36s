@@ -274,6 +274,9 @@ static void pump(void)
                 b |= keys[i].vita;
     }
     s.buttons = b;
+    if (b != g_state.buttons && getenv("DCRT_TRACE_INPUT"))
+        fprintf(stderr, "[dcrt] input: buttons %#06x sticks %u %u %u %u\n", b, s.lx, s.ly,
+                s.rx, s.ry);
     g_state = s;
     /* Select + Start held together quits, the usual handheld convention. */
     if ((b & (B_SELECT | B_START)) == (B_SELECT | B_START) && getenv("DCRT_NO_QUIT_COMBO") == NULL) {
@@ -333,6 +336,23 @@ void video_present(const void *base, uint32_t pitch, uint32_t width,
     p_glClearColor(0, 0, 0, 1);
     p_glClear(GL_COLOR_BUFFER_BIT);
     p_glViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
+    /* DCRT_VIDEO_TEST=1 paints a slowly cycling colour instead of the
+     * framebuffer, to check presentation before the renderer exists. */
+    static int test = -1;
+    static unsigned frame;
+    if (test < 0) {
+        const char *t = getenv("DCRT_VIDEO_TEST");
+        test = t && *t == '1';
+    }
+    if (test) {
+        float f = (float)(frame++ % 180) / 180.0f;
+        p_glClearColor(f, 0.3f, 1.0f - f, 1);
+        p_glClear(GL_COLOR_BUFFER_BIT);
+        p_SDL_GL_SwapWindow(g_window);
+        pump();
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
     p_glDisable(GL_BLEND);
     p_glDisable(GL_DEPTH_TEST);
     p_glDisable(GL_SCISSOR_TEST);
