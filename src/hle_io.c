@@ -123,15 +123,187 @@ static int64_t hle_sceIoLseek(int fd, int64_t off, int whence)
 
 static int hle_ok(void) { return 0; }
 
-/* Save slots are recorded as savedata0:sce_sys/dcrt_slotN (written once
- * sceAppUtilSaveDataDataSave is implemented). A missing slot is reported
- * as SCE_APPUTIL_ERROR_SAVEDATA_SLOT_NOT_FOUND, as on a first boot. */
+/* Save data. The game's files live under savedata0: (DCRT_SAVE). Slot
+ * parameters (SceAppUtilSaveDataSlotParam, 0x34C bytes) are kept as
+ * savedata0:sce_sys/dcrt_slotN. A missing slot is reported as not found, as
+ * on a first boot. Layouts follow vitasdk's psp2/apputil.h. */
+#define SLOT_PARAM_SIZE 0x34C
+#define APPUTIL_SLOT_NOT_FOUND 0x80100820 /* the game handles this as "no save yet" */
+
+static int slot_path(unsigned slot, char *host, size_t len)
+{
+    char vita[64];
+    snprintf(vita, sizeof(vita), "savedata0:sce_sys/dcrt_slot%u", slot);
+    return map_path(vita, host, len);
+}
+
+/* Creates every missing parent folder of `path`. */
+static void make_parents(const char *path)
+{
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    for (char *q = tmp + 1; *q; q++) {
+        if (*q != '/')
+            continue;
+        *q = 0;
+        mkdir(tmp, 0755);
+        *q = '/';
+    }
+}
+
+static int write_slot(unsigned slot, const void *param)
+{
+    char host[1024];
+    uint8_t buf[SLOT_PARAM_SIZE];
+    if (slot_path(slot, host, sizeof(host)))
+        return -1;
+    memset(buf, 0, sizeof(buf));
+    if (param)
+        memcpy(buf, param, sizeof(buf));
+    make_parents(host);
+    FILE *f = fopen(host, "wb");
+    if (!f)
+        return -1;
+    size_t n = fwrite(buf, 1, sizeof(buf), f);
+    fclose(f);
+    return n == sizeof(buf) ? 0 : -1;
+}
+
 static int hle_sceAppUtilSaveDataSlotGetParam(unsigned slot, void *param, const void *mount_point)
 {
-    char vita[64], host[1024];
-    snprintf(vita, sizeof(vita), "savedata0:sce_sys/dcrt_slot%u", slot);
-    if (map_path(vita, host, sizeof(host)) || access(host, F_OK))
-        return (int)0x80100820;
+    char host[1024];
+    (void)mount_point;
+    if (slot_path(slot, host, sizeof(host)) || access(host, F_OK)) {
+        fprintf(stderr, "[dcrt] apputil: slot %u param: not found\n", slot);
+        return (int)APPUTIL_SLOT_NOT_FOUND;
+    }
+    if (param) {
+        memset(param, 0, SLOT_PARAM_SIZE);
+        FILE *f = fopen(host, "rb");
+        if (f) {
+            size_t n = fread(param, 1, SLOT_PARAM_SIZE, f);
+            (void)n;
+            fclose(f);
+        }
+    }
+    fprintf(stderr, "[dcrt] apputil: slot %u param: found\n", slot);
+    return 0;
+}
+
+/* Vita paths in save calls may be relative to the mount point. */
+static int save_path(const char *path, char *host, size_t len)
+{
+    char vita[512];
+    if (!path)
+        return -1;
+    if (strchr(path, ':'))
+        snprintf(vita, sizeof(vita), "%s", path);
+    else
+        snprintf(vita, sizeof(vita), "savedata0:%s", path);
+    return map_path(vita, host, len);
+}
+
+/* SceAppUtilSaveDataFileSlot: id@0 slotParam@4 (0x28 bytes).
+ * SceAppUtilSaveDataFile: filePath@0 buf@4 bufSize@8 offset@0x10 (int64)
+ * mode@0x18 progDelta@0x1C (0x40 bytes). Mode 0 writes at the offset,
+ * 1 also truncates, 2 creates a folder. */
+static int hle_sceAppUtilSaveDataDataSave(const uint8_t *slot, const uint8_t *files, unsigned count,
+                                          const void *mount_point, uint32_t *required_kb)
+{
+    (void)mount_point;
+    if (required_kb)
+        *required_kb = 0;
+    if (slot) {
+        uint32_t id;
+        const void *param;
+        memcpy(&id, slot, 4);
+        memcpy(&param, slot + 4, 4);
+        char host[1024];
+        if (param || slot_path(id, host, sizeof(host)) || access(host, F_OK)) {
+            if (write_slot(id, param))
+                fprintf(stderr, "[dcrt] apputil: could not write slot %u\n", id);
+        }
+        fprintf(stderr, "[dcrt] apputil: save into slot %u (%s param), %u files\n", id, param ? "new" : "same", count);
+    } else {
+        fprintf(stderr, "[dcrt] apputil: save, no slot, %u files\n", count);
+    }
+    for (unsigned i = 0; files && i < count; i++) {
+        const uint8_t *e = files + i * 0x40;
+        const char *path;
+        const void *buf;
+        uint32_t size, mode;
+        int64_t offset;
+        memcpy(&path, e, 4);
+        memcpy(&buf, e + 4, 4);
+        memcpy(&size, e + 8, 4);
+        memcpy(&offset, e + 0x10, 8);
+        memcpy(&mode, e + 0x18, 4);
+        char host[1024];
+        if (save_path(path, host, sizeof(host))) {
+            fprintf(stderr, "[dcrt] apputil:   bad path %s\n", path ? path : "(null)");
+            return (int)0x80100600; /* SCE_APPUTIL_ERROR_PARAMETER */
+        }
+        make_parents(host);
+        if (mode == 2) {
+            mkdir(host, 0755);
+            fprintf(stderr, "[dcrt] apputil:   folder %s\n", path);
+            continue;
+        }
+        int fd = open(host, O_WRONLY | O_CREAT | (mode == 1 ? O_TRUNC : 0), 0644);
+        if (fd < 0) {
+            fprintf(stderr, "[dcrt] apputil:   cannot open %s (errno %d)\n", host, errno);
+            return (int)0x80100643; /* SCE_APPUTIL_ERROR_SAVEDATA_NO_SPACE_FS */
+        }
+        ssize_t n = buf && size ? pwrite(fd, buf, size, (off_t)offset) : 0;
+        fsync(fd);
+        close(fd);
+        fprintf(stderr, "[dcrt] apputil:   file %s: %u bytes at %lld, mode %u -> %d\n", path, size,
+                (long long)offset, mode, (int)n);
+        if (n < 0 || (uint32_t)n != (buf ? size : 0))
+            return (int)0x80100643;
+    }
+    return 0;
+}
+
+/* SceAppUtilSaveDataRemoveItem: dataPath@0 mode@4 (0x2C bytes). */
+static int hle_sceAppUtilSaveDataDataRemove(const uint8_t *slot, const uint8_t *items, unsigned count,
+                                            const void *mount_point)
+{
+    (void)mount_point;
+    for (unsigned i = 0; items && i < count; i++) {
+        const char *path;
+        memcpy(&path, items + i * 0x2C, 4);
+        char host[1024];
+        if (save_path(path, host, sizeof(host)))
+            continue;
+        int r = unlink(host);
+        if (r && errno == EISDIR)
+            r = rmdir(host);
+        fprintf(stderr, "[dcrt] apputil: remove %s -> %d\n", path, r);
+    }
+    if (slot) {
+        uint32_t id;
+        memcpy(&id, slot, 4);
+        fprintf(stderr, "[dcrt] apputil: remove in slot %u\n", id);
+    }
+    return 0;
+}
+
+/* Save data dialog: there is no system UI here, so a dialog finishes at
+ * once and the game carries on. */
+static int g_savedialog_active;
+static int hle_sceSaveDataDialogInit(const void *param)
+{
+    (void)param;
+    fprintf(stderr, "[dcrt] apputil: save data dialog opened (finishes at once)\n");
+    g_savedialog_active = 1;
+    return 0;
+}
+static int hle_sceSaveDataDialogGetStatus(void) { return g_savedialog_active ? 2 : 0; } /* FINISHED / NONE */
+static int hle_sceSaveDataDialogGetSubStatus(void) { return 0; }
+static int hle_sceSaveDataDialogTerm(void)
+{
+    g_savedialog_active = 0;
     return 0;
 }
 
@@ -177,6 +349,14 @@ static int hle_sceIoRemove(const char *path)
 const HleNamed hle_io_table[] = {
     HLE("SceLibKernel", sceIoOpen),
     HLE("SceAppUtil", sceAppUtilSaveDataSlotGetParam),
+    HLE("SceAppUtil", sceAppUtilSaveDataDataSave),
+    HLE("SceAppUtil", sceAppUtilSaveDataDataRemove),
+    HLE("SceCommonDialog", sceSaveDataDialogInit),
+    HLE("SceCommonDialog", sceSaveDataDialogGetStatus),
+    HLE("SceCommonDialog", sceSaveDataDialogGetSubStatus),
+    HLE("SceCommonDialog", sceSaveDataDialogTerm),
+    HLE_AS("SceCommonDialog", "sceSaveDataDialogContinue", hle_ok),
+    HLE_AS("SceCommonDialog", "sceSaveDataDialogFinish", hle_ok),
     HLE_AS("SceAppUtil", "sceAppUtilDrmOpen", hle_ok),
     HLE_AS("SceAppUtil", "sceAppUtilDrmClose", hle_ok),
     HLE("SceIofilemgr", sceIoClose),
