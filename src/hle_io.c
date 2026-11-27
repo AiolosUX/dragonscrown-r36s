@@ -2,6 +2,7 @@
  * File IO. Vita device paths are mapped onto host folders:
  *   app0:          -> DCRT_APP0 (default: current directory)
  *   savedata0:, ux0:data/ -> DCRT_SAVE (default: ./save)
+ *   addcont0:      -> DCRT_ADDCONT (default: ./addcont), DLC
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -38,6 +39,10 @@ static int map_path(const char *vita, char *out, size_t outlen)
         rest = vita + 10;
     } else if (strncmp(vita, "ux0:data/", 9) == 0) {
         root = hle_save_dir();
+        rest = vita + 9;
+    } else if (strncmp(vita, "addcont0:", 9) == 0) {
+        const char *d = getenv("DCRT_ADDCONT");
+        root = d && *d ? d : "./addcont";
         rest = vita + 9;
     } else {
         fprintf(stderr, "[dcrt] io: unmapped path %s\n", vita);
