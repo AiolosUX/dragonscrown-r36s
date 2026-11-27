@@ -210,7 +210,17 @@ int video_init(void)
         pthread_mutex_unlock(&g_lock);
         return -1;
     }
-    p_SDL_GL_SetSwapInterval(0); /* the game paces itself on vblank */
+    /* With swap interval 0, SDL's KMSDRM backend queues a page flip while the
+     * previous one is still pending and drops the frame (EBUSY). Sync swaps to
+     * the display unless DCRT_VSYNC=0. */
+    {
+        const char *vs = getenv("DCRT_VSYNC");
+        int interval = (vs && vs[0] == '0') ? 0 : 1;
+        if (p_SDL_GL_SetSwapInterval(interval) != 0 && interval)
+            fprintf(stderr, "[dcrt] video: vsync not available: %s\n", p_SDL_GetError());
+        else
+            fprintf(stderr, "[dcrt] video: swap interval %d\n", interval);
+    }
     p_SDL_ShowCursor(0);
 
     g_prog = p_glCreateProgram();
