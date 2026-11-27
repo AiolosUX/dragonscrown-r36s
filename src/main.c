@@ -6,6 +6,7 @@
  * real implementations replace the stubs.
  */
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -83,6 +84,33 @@ static void on_fault(int sig, siginfo_t *si, void *ctx)
                  mc->arm_r9, mc->arm_r10, mc->arm_fp);
     if (n > 0)
         (void)!write(2, buf, (size_t)n);
+    /* Outside the game image: name the library and symbol for pc and lr,
+     * and list return addresses into the game found on the stack. */
+    if (mc->arm_pc < 0x81000000ul || mc->arm_pc >= 0x82000000ul) {
+        const unsigned long where[2] = { mc->arm_pc, mc->arm_lr };
+        for (int k = 0; k < 2; k++) {
+            Dl_info di;
+            if (dladdr((void *)where[k], &di) && di.dli_fname) {
+                n = snprintf(buf, sizeof(buf), "[dcrt] %s %#lx is in %s (base %p) %s+%#lx\n", k ? "lr" : "pc",
+                             where[k], di.dli_fname, di.dli_fbase, di.dli_sname ? di.dli_sname : "?",
+                             di.dli_saddr ? where[k] - (unsigned long)di.dli_saddr : 0ul);
+                if (n > 0)
+                    (void)!write(2, buf, (size_t)n);
+            }
+        }
+        const unsigned long *sp = (const unsigned long *)(mc->arm_sp & ~3ul);
+        int found = 0;
+        for (int i = 0; i < 1024 && found < 12; i++) {
+            const unsigned long v = sp[i];
+            if (v >= 0x81000000ul && v < 0x82000000ul) {
+                n = snprintf(buf, sizeof(buf), "[dcrt] stack +%#x: game address %#lx (image offset %#lx)\n",
+                             i * 4, v, (v & ~1ul) - 0x81000000ul);
+                if (n > 0)
+                    (void)!write(2, buf, (size_t)n);
+                found++;
+            }
+        }
+    }
     if (mc->arm_pc >= 0x81000000ul && mc->arm_pc < 0x82000000ul) {
         const unsigned char *p = (const unsigned char *)(mc->arm_pc & ~1ul);
         n = snprintf(buf, sizeof(buf),
