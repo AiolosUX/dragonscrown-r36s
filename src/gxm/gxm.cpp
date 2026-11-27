@@ -234,6 +234,7 @@ struct Context {
 bool g_gl_tried, g_gl_ok;
 GLint g_ubo_align = 256;
 uint32_t g_frame;
+uint32_t g_draws, g_scenes; // since the last stats line
 bool g_readback = env_flag("DCRT_GXM_READBACK");
 bool g_rehash = !std::getenv("DCRT_TEX_REHASH") || env_flag("DCRT_TEX_REHASH");
 
@@ -248,6 +249,10 @@ struct Ring {
         , size(s) {}
 
     // Copies data into the buffer; returns its offset. Leaves it bound.
+    // Each draw writes a fresh range through an unsynchronized map, so the
+    // driver never has to copy a buffer the GPU is still reading (with
+    // glBufferSubData, Mali shadow-copies the whole buffer on every call).
+    // When the buffer is full its storage is orphaned and writing restarts.
     size_t push(const void *data, size_t bytes, size_t alignment) {
         if (!buffer) {
             glGenBuffers(1, &buffer);
@@ -260,13 +265,19 @@ struct Ring {
         if (pos + bytes > size) {
             while (bytes > size)
                 size *= 2;
-            // Orphan the storage: the driver keeps the old copy for draws
-            // still in flight.
             glBufferData(target, static_cast<GLsizeiptr>(size), nullptr, GL_STREAM_DRAW);
             pos = 0;
         }
-        if (bytes)
-            glBufferSubData(target, static_cast<GLintptr>(pos), static_cast<GLsizeiptr>(bytes), data);
+        if (bytes) {
+            void *dst = glMapBufferRange(target, static_cast<GLintptr>(pos), static_cast<GLsizeiptr>(bytes),
+                GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_INVALIDATE_RANGE_BIT);
+            if (dst) {
+                std::memcpy(dst, data, bytes);
+                glUnmapBuffer(target);
+            } else {
+                glBufferSubData(target, static_cast<GLintptr>(pos), static_cast<GLsizeiptr>(bytes), data);
+            }
+        }
         const size_t at = pos;
         pos += bytes;
         return at;
@@ -963,6 +974,7 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     }
     enabled_attribs = now_enabled;
 
+    g_draws++;
     const size_t index_size = index_format == SCE_GXM_INDEX_FORMAT_U16 ? 2 : 4;
     const size_t index_at = g_index_ring.push(indices, index_size * index_count, index_size);
     glDrawElements(primitive_mode(prim), static_cast<GLsizei>(index_count),
@@ -970,7 +982,8 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
 
     if (g_trace) {
         static uint32_t traced;
-        if (traced++ < 200) {
+        static const uint32_t limit = std::getenv("DCRT_TRACE_DRAWS") ? std::atoi(std::getenv("DCRT_TRACE_DRAWS")) : 200;
+        if (traced++ < limit) {
             GXM_LOG("draw prim %#x count %u vp %08x fp %08x textures %#lx err %#x\n", prim, index_count,
                 vp.program->binary_guid, fp.program->binary_guid, fp.textures_used.to_ulong(), glGetError());
         }
@@ -1378,8 +1391,11 @@ static int hle_sceGxmEndScene(Context *ctx, const Notification *vertex_notify, c
     if (!ctx->in_scene)
         return ERR_NOT_WITHIN_SCENE;
     ctx->in_scene = false;
+    g_scenes++;
     if (ctx->target && g_readback)
         write_back(*ctx->target);
+    if (ctx->target)
+        glFlush(); // hand the scene to the GPU now
     if (ctx->gl_held)
         video_gl_release();
     ctx->gl_held = false;
@@ -1465,6 +1481,11 @@ static void hle_ignore_state(Context *, uint32_t) {}
 // GPU is done. Drawing is already finished when this is called.
 static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, const void *data) {
     g_frame++;
+    if (g_trace && (g_frame <= 3 || g_frame % 60 == 0)) {
+        GXM_LOG("frame %u: %u scenes, %u draws since last report, %zu textures, %zu surfaces\n", g_frame, g_scenes,
+            g_draws, g_textures.size(), g_surfaces.size());
+        g_scenes = g_draws = 0;
+    }
     if (g_display_cb)
         g_display_cb(data);
     return 0;
