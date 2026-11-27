@@ -1169,11 +1169,16 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
         const char *v = std::getenv("DCRT_PER_DRAW");
         if (v && !std::strcmp(v, "flush")) return 1;
         if (v && !std::strcmp(v, "finish")) return 2;
+        if (v && !std::strcmp(v, "finish-tex")) return 3;
+        if (v && !std::strcmp(v, "finish-notex")) return 4;
+        if (v && !std::strcmp(v, "finish-stencil")) return 5;
         return 0;
     }();
+    const bool uses_tex = fp.textures_used.any();
     if (per_draw == 1)
         glFlush();
-    else if (per_draw == 2)
+    else if (per_draw == 2 || (per_draw == 3 && uses_tex) || (per_draw == 4 && !uses_tex)
+        || (per_draw == 5 && (ctx->stencil_func == SCE_GXM_STENCIL_FUNC_NEVER || ctx->stencil_write_mask)))
         glFinish();
     else if (split_pass || (g_scene_draws <= 64 && (split_after >> (g_scene_draws - 1)) & 1)) {
         uint8_t one[4];
