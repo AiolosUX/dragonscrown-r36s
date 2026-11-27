@@ -975,6 +975,64 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     }
     enabled_attribs = now_enabled;
 
+    // DCRT_DRAW_DUMP=N logs the inputs of the first N draws: attribute
+    // layout, the first vertices as floats, indices and vertex uniforms.
+    static const int dump_limit = std::getenv("DCRT_DRAW_DUMP") ? std::atoi(std::getenv("DCRT_DRAW_DUMP")) : 0;
+    static int dumped;
+    if (dumped < dump_limit) {
+        dumped++;
+        GXM_LOG("dump draw %d: prim %#x count %u index %s vp %08x, %zu attributes, %zu streams\n", dumped, prim,
+            index_count, index_format == SCE_GXM_INDEX_FORMAT_U16 ? "u16" : "u32", vp.program->binary_guid,
+            vp.attributes.size(), vp.streams.size());
+        for (const SceGxmVertexAttribute &a : vp.attributes) {
+            auto info_it = vp.attribute_infos.find(a.regIndex);
+            const bool known = info_it != vp.attribute_infos.end();
+            const uint32_t stride = a.streamIndex < vp.streams.size() ? vp.streams[a.streamIndex].stride : 0;
+            const uint32_t isrc = a.streamIndex < vp.streams.size() ? vp.streams[a.streamIndex].indexSource : 0;
+            GXM_LOG("  attr reg %u -> loc %d: stream %u offset %u format %u x%u stride %u isrc %u regformat %d type %d comps %d\n",
+                a.regIndex, known ? static_cast<int>(info_it->second.location) : -1, a.streamIndex, a.offset, a.format,
+                a.componentCount, stride, isrc, known ? static_cast<int>(info_it->second.regformat) : -1,
+                known ? static_cast<int>(info_it->second.gxm_type) : -1, known ? static_cast<int>(info_it->second.component_count) : -1);
+        }
+        for (size_t i = 0; i < vp.streams.size() && i < SCE_GXM_MAX_VERTEX_STREAMS; i++) {
+            if (!ctx->stream_data[i])
+                continue;
+            const float *f = static_cast<const float *>(ctx->stream_data[i]);
+            const size_t n = std::min<size_t>(stream_bytes[i] / 4, 16);
+            std::string line;
+            char buf[32];
+            for (size_t k = 0; k < n; k++) {
+                std::snprintf(buf, sizeof buf, " %g", f[k]);
+                line += buf;
+            }
+            GXM_LOG("  stream %zu (%zu bytes) floats:%s\n", i, stream_bytes[i], line.c_str());
+        }
+        {
+            std::string line;
+            char buf[32];
+            for (uint32_t k = 0; k < std::min<uint32_t>(index_count, 12); k++) {
+                std::snprintf(buf, sizeof buf, " %u",
+                    index_format == SCE_GXM_INDEX_FORMAT_U16 ? static_cast<const uint16_t *>(indices)[k]
+                                                             : static_cast<const uint32_t *>(indices)[k]);
+                line += buf;
+            }
+            GXM_LOG("  indices:%s (max %u)\n", line.c_str(), max_index);
+        }
+        {
+            std::string line;
+            char buf[32];
+            const uint32_t def = SCE_GXM_DEFAULT_UNIFORM_BUFFER_CONTAINER_INDEX;
+            const float *u = static_cast<const float *>(ctx->vertex_default);
+            const uint32_t n = u ? std::min<uint32_t>(vp.uniforms.sizes[def], 32) : 0;
+            for (uint32_t k = 0; k < n; k++) {
+                std::snprintf(buf, sizeof buf, " %g", u[k]);
+                line += buf;
+            }
+            GXM_LOG("  vertex uniforms (default %u floats, total %u, buffer %p):%s\n", vp.uniforms.sizes[def],
+                vp.uniforms.total, ctx->vertex_default, line.c_str());
+        }
+    }
+
     g_draws++;
     const size_t index_size = index_format == SCE_GXM_INDEX_FORMAT_U16 ? 2 : 4;
     const size_t index_at = g_index_ring.push(indices, index_size * index_count, index_size);
