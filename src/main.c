@@ -124,6 +124,10 @@ static void on_fault(int sig, siginfo_t *si, void *ctx)
         if (g_crash_dump) {
             unsigned long pc = mc->arm_pc & ~15ul;
             dump_mem("code", pc - 0x200, 0x240);
+            if (mc->arm_lr >= 0x81000000ul && mc->arm_lr < 0x82000000ul) {
+                unsigned long lr = mc->arm_lr & ~15ul;
+                dump_mem("caller code", lr - 0x180, 0x1a0);
+            }
         }
     }
     {
@@ -132,6 +136,24 @@ static void on_fault(int sig, siginfo_t *si, void *ctx)
         if (n > 0)
             (void)!write(2, buf, (size_t)n);
         dc_dump_recent_calls();
+    }
+    /* DCRT_PEEK=addr,addr...: print the C strings at those addresses. */
+    {
+        const char *pk = getenv("DCRT_PEEK");
+        while (pk && *pk) {
+            char *end;
+            unsigned long a = strtoul(pk, &end, 16);
+            if (end == pk)
+                break;
+            if (a >= 0x81000000ul && a < 0x82000000ul) {
+                const char *str = (const char *)a;
+                size_t len = strnlen(str, 200);
+                n = snprintf(buf, sizeof(buf), "[dcrt] peek %#lx: \"%.*s\"\n", a, (int)len, str);
+                if (n > 0)
+                    (void)!write(2, buf, (size_t)n);
+            }
+            pk = *end ? end + 1 : end;
+        }
     }
     if (g_crash_dump) {
         dump_reg_targets(mc);
