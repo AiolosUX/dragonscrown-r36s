@@ -5,7 +5,10 @@
 module_start:
     r0 = 7; r0 = SceDcTest::triple(r0)      -> 21 (bound to native code)
     r4 = r0; r0 = 5; SceDcTest::missing(r0) -> 0  (logged stub)
-    return r0 + r4                           -> 21
+    r0 += *(*DATA)        (DATA word patched by an Abs32 var reloc)
+    r0 += *(movw/movt)    (instruction pair patched by MOVW/MOVT relocs)
+    return                                   -> 21 + 100 + 100 = 221
+SceDcTest::value (NID 0x33333333) is a variable import worth 100.
 
 Writes <out>.elf (plain ELF) and <out>.self (SELF, zlib segments).
 """
@@ -36,6 +39,15 @@ def build():
     emit(0xE3A00005)            # mov r0, #5
     bl2 = len(code); emit(0)    # bl stub1
     emit(0xE0800004)            # add r0, r0, r4
+    emit(0xE3001000 | (DATA & 0xFFF) | ((DATA >> 12 & 0xF) << 16))          # movw r1, #DATA lo
+    emit(0xE3401000 | (DATA >> 16 & 0xFFF) | ((DATA >> 28 & 0xF) << 16))    # movt r1, #DATA hi
+    emit(0xE5911000)            # ldr r1, [r1]
+    emit(0xE5911000)            # ldr r1, [r1]
+    emit(0xE0800001)            # add r0, r0, r1
+    movw = len(code); emit(0xE3002000)  # movw r2, #0 (relocated)
+    emit(0xE3402000)            # movt r2, #0 (relocated)
+    emit(0xE5922000)            # ldr r2, [r2]
+    emit(0xE0800002)            # add r0, r0, r2
     emit(0xE8BD8010)            # pop {r4, pc}
     while len(code) % 16:
         code.extend(b"\0")
@@ -53,10 +65,20 @@ def build():
     libname = len(code); code.extend(b"SceDcTest\0\0\0")
     nids = len(code); code.extend(struct.pack("<II", 0x11111111, 0x22222222))
     ents = len(code); code.extend(struct.pack("<II", BASE + stub0, BASE + stub1))
+    # Variable reference table: header (size incl. header << 4), then a
+    # format-1 Abs32 entry for the DATA word (segment 1, offset 0) and
+    # format-2 MOVW/MOVT entries for the instruction pair (segment 0).
+    vref = len(code)
+    code.extend(struct.pack("<I", (4 + 8 + 12 + 12) << 4))
+    code.extend(struct.pack("<II", 1 | (1 << 4) | (2 << 8), 0))
+    code.extend(struct.pack("<III", 2 | (0 << 4) | (43 << 8), movw, 0))
+    code.extend(struct.pack("<III", 2 | (0 << 4) | (44 << 8), movw + 4, 0))
+    vnids = len(code); code.extend(struct.pack("<I", 0x33333333))
+    vents = len(code); code.extend(struct.pack("<I", BASE + vref))
     imp = len(code)
-    code.extend(struct.pack("<6HI9I", 0x34, 1, 0, 2, 0, 0, 0, 0xDC7E5700,
+    code.extend(struct.pack("<6HI9I", 0x34, 1, 0, 2, 1, 0, 0, 0xDC7E5700,
                             BASE + libname, 0, BASE + nids, BASE + ents,
-                            0, 0, 0, 0))
+                            BASE + vnids, BASE + vents, 0, 0))
     imp_end = len(code)
     mi = len(code)
     name = b"DcSynthetic".ljust(27, b"\0")

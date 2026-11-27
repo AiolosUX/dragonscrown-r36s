@@ -115,7 +115,28 @@ static void hle_xerror(const char *what)
     abort();
 }
 
+/* Dinkumware data imported by the game. _Tolotab and _Touptab are
+ * pointers to case-mapping tables indexed by the character (with -1 for
+ * EOF), so they point one entry into a 257-entry array. _Stderr is a FILE
+ * object; the game only passes its address back to fprintf above. */
+static short g_tolo[257], g_toup[257];
+static const short *g_tolotab = &g_tolo[1];
+static const short *g_touptab = &g_toup[1];
+static uint8_t g_stderr_file[256];
+
+static void __attribute__((constructor)) init_case_tables(void)
+{
+    g_tolo[0] = g_toup[0] = -1;
+    for (int c = 0; c < 256; c++) {
+        g_tolo[c + 1] = (short)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+        g_toup[c + 1] = (short)(c >= 'a' && c <= 'z' ? c - 32 : c);
+    }
+}
+
 const HleNamed hle_libc_table[] = {
+    HLE_AS("SceLibc", "_Tolotab", &g_tolotab),
+    HLE_AS("SceLibc", "_Touptab", &g_touptab),
+    HLE_AS("SceLibc", "_Stderr", g_stderr_file),
     HLE("SceLibc", __aeabi_atexit),
     HLE_AS("SceLibc", "__cxa_atexit", hle___aeabi_atexit),
     HLE("SceLibc", __cxa_guard_acquire),

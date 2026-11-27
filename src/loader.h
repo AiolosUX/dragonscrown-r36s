@@ -20,7 +20,8 @@ typedef struct {
     HleFunc fn;
 } HleBinding;
 
-/* Registers implementations; later registrations override earlier ones. */
+/* Registers implementations; later registrations override earlier ones.
+ * Variable imports use the same table: fn is then the variable's address. */
 void hle_register(const HleBinding *table, unsigned count);
 
 typedef struct {
@@ -28,6 +29,8 @@ typedef struct {
     uint32_t size;        /* bytes reserved from base */
     unsigned bound;       /* imports bound to a native implementation */
     unsigned stubbed;     /* imports routed to the logging stub */
+    unsigned vars_bound;  /* variable imports pointed at our storage */
+    unsigned vars_missing; /* variable imports with no implementation */
 } LoadedModule;
 
 /* Maps segments at their Vita addresses (ET_SCE_EXEC only for now), then
