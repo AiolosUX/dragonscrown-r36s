@@ -6,7 +6,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include "nid_db.h"
 #include "reloc.h"
@@ -86,6 +88,46 @@ uint32_t dc_import_dispatch(uint32_t index, uint32_t *regs)
  * import before running it. dc_trace_trampoline saves the argument
  * registers, calls this, then jumps to the returned implementation. */
 static unsigned g_trace_max;
+static int g_route; /* bound imports go through dc_trace_dispatch */
+static unsigned g_import_count;
+static unsigned *g_prev_calls;
+
+/* DCRT_HLE_STATS=1: every 10 s, list the imports the game called most
+ * since the last report, to see what it is waiting on. */
+static void *hle_stats_thread(void *arg)
+{
+    (void)arg;
+    for (int round = 1;; round++) {
+        sleep(10);
+        unsigned top[25] = {0};
+        unsigned topn[25] = {0};
+        int n = 0;
+        for (unsigned i = 0; i < g_import_count; i++) {
+            unsigned c = __atomic_load_n(&g_imports[i].calls, __ATOMIC_RELAXED);
+            unsigned d = c - g_prev_calls[i];
+            g_prev_calls[i] = c;
+            if (!d)
+                continue;
+            int at = n < 25 ? n++ : 24;
+            if (at == 24 && n == 25 && d <= topn[24])
+                continue;
+            while (at > 0 && topn[at - 1] < d) {
+                top[at] = top[at - 1];
+                topn[at] = topn[at - 1];
+                at--;
+            }
+            top[at] = i;
+            topn[at] = d;
+        }
+        fprintf(stderr, "[dcrt] hle stats %ds: %d imports called\n", round * 10, n);
+        for (int k = 0; k < n; k++) {
+            const ImportInfo *ii = &g_imports[top[k]];
+            fprintf(stderr, "[dcrt]   %8u %s::%s%s\n", topn[k], ii->library,
+                    ii->name ? ii->name : "?", ii->fn ? "" : " (unimplemented)");
+        }
+    }
+    return NULL;
+}
 
 HleFunc dc_trace_dispatch(uint32_t index, const uint32_t *regs)
 {
@@ -178,6 +220,7 @@ int loader_map(const VitaModule *m, LoadedModule *out, char *err,
     for (uint32_t i = 0; i < m->num_imports; i++)
         total += m->imports[i].num_functions;
     g_imports = calloc(total ? total : 1, sizeof(*g_imports));
+    g_import_count = total;
     size_t thunk_bytes = ((size_t)total * 16 + 0xFFF) & ~(size_t)0xFFF;
     uint32_t *thunks = thunk_bytes
         ? mmap(NULL, thunk_bytes, PROT_READ | PROT_WRITE,
@@ -193,6 +236,11 @@ int loader_map(const VitaModule *m, LoadedModule *out, char *err,
         if (!g_trace_max)
             g_trace_max = 5;
     }
+    g_route = g_trace_max != 0;
+    const char *st = getenv("DCRT_HLE_STATS");
+    int stats = st && *st && *st != '0';
+    if (stats)
+        g_route = 1;
     unsigned idx = 0;
     for (uint32_t i = 0; i < m->num_imports; i++) {
         const VitaImportLib *l = &m->imports[i];
@@ -209,7 +257,7 @@ int loader_map(const VitaModule *m, LoadedModule *out, char *err,
             HleFunc fn = hle_find(l->library, ii->nid);
             ii->fn = fn;
             uint32_t target;
-            if (fn && g_trace_max) {
+            if (fn && g_route) {
                 uint32_t *t = thunks + 4 * idx;
                 t[0] = 0xE59FC000u;
                 t[1] = 0xE59FF000u;
@@ -282,6 +330,12 @@ int loader_map(const VitaModule *m, LoadedModule *out, char *err,
     }
     if (thunks)
         __builtin___clear_cache((char *)thunks, (char *)thunks + thunk_bytes);
+    if (stats) {
+        g_prev_calls = calloc(total ? total : 1, sizeof(*g_prev_calls));
+        pthread_t t;
+        if (g_prev_calls && !pthread_create(&t, NULL, hle_stats_thread, NULL))
+            pthread_detach(t);
+    }
     return 0;
 }
 
