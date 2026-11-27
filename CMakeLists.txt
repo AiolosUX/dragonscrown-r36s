@@ -9,7 +9,8 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter)
 find_package(ZLIB REQUIRED)
 
 # Portable reader + NID names: builds on any host.
-add_library(vitaelf STATIC src/vita_elf.c src/nid_lookup.c src/nid_db.c)
+add_library(vitaelf STATIC src/vita_elf.c src/nid_lookup.c src/nid_db.c
+                    src/reloc.c)
 target_include_directories(vitaelf PUBLIC src)
 target_link_libraries(vitaelf PUBLIC ZLIB::ZLIB)
 

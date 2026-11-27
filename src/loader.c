@@ -9,6 +9,7 @@
 #include <sys/mman.h>
 
 #include "nid_db.h"
+#include "reloc.h"
 
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
@@ -232,6 +233,35 @@ int loader_map(const VitaModule *m, LoadedModule *out, char *err,
         }
     }
     g_import_count = total;
+
+    /* Variable imports: point every use at our storage. A variable with no
+     * implementation gets a zeroed placeholder word so reads see 0 rather
+     * than whatever the reference table held. */
+    for (uint32_t i = 0; i < m->num_imports; i++) {
+        const VitaImportLib *l = &m->imports[i];
+        for (uint32_t v = 0; v < l->num_vars; v++) {
+            uint32_t nid = l->var_nids[v];
+            const char *name = nid_lookup(l->library, nid);
+            HleFunc addr = hle_find(l->library, nid);
+            if (addr) {
+                out->vars_bound++;
+            } else {
+                static uint32_t placeholder[64];
+                addr = (HleFunc)(void *)&placeholder[out->vars_missing % 64];
+                out->vars_missing++;
+                fprintf(stderr, "[dcrt] unimplemented variable %s::%s (%08X)\n",
+                        l->library, name ? name : "?", nid);
+            }
+            int n = vita_reloc_var_import(m, l->var_entries[v],
+                                          (uint32_t)(uintptr_t)addr, err, errlen);
+            if (n < 0)
+                return -1;
+            if (getenv("DCRT_TRACE_HLE"))
+                fprintf(stderr, "[dcrt] variable %s::%s -> %p, %d uses\n", l->library,
+                        name ? name : "?", (void *)addr, n);
+        }
+    }
+
     if (thunks && mprotect(thunks, thunk_bytes, PROT_READ | PROT_EXEC)) {
         set_err(err, errlen, "mprotect thunks: %s", strerror(errno));
         return -1;

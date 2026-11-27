@@ -148,8 +148,10 @@ int main(int argc, char **argv)
         fprintf(stderr, "[dcrt] %s\n", err);
         return 1;
     }
-    printf("[dcrt] mapped %s at %#x (+%#x), imports bound=%u stubbed=%u\n",
-           m.module_name, lm.base, lm.size, lm.bound, lm.stubbed);
+    printf("[dcrt] mapped %s at %#x (+%#x), imports bound=%u stubbed=%u, "
+           "variables bound=%u missing=%u\n",
+           m.module_name, lm.base, lm.size, lm.bound, lm.stubbed, lm.vars_bound,
+           lm.vars_missing);
     if (!run)
         return 0;
     printf("[dcrt] calling module_start at %#x\n", m.module_start);

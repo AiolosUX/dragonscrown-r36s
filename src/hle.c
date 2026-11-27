@@ -11,6 +11,7 @@
 /* Test hook used by tests/run_synthetic.sh: SceDcTest::triple returns r0*3,
  * proving that a bound native function receives arguments and returns. */
 static int dc_test_triple(int x) { return x * 3; }
+static int dc_test_value = 100; /* SceDcTest variable import */
 
 static void register_named(const HleNamed *t, unsigned n)
 {
@@ -45,8 +46,9 @@ void hle_register_all(void)
     if (t && strcmp(t, "1") == 0) {
         static const HleBinding test[] = {
             {"SceDcTest", 0x11111111u, (HleFunc)dc_test_triple},
+            {"SceDcTest", 0x33333333u, (HleFunc)(void *)&dc_test_value},
         };
-        hle_register(test, 1);
+        hle_register(test, 2);
     }
     register_named(hle_kernel_table, hle_kernel_count);
     register_named(hle_libc_table, hle_libc_count);
