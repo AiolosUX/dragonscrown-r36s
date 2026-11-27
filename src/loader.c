@@ -99,8 +99,8 @@ static void *hle_stats_thread(void *arg)
     (void)arg;
     for (int round = 1;; round++) {
         sleep(10);
-        unsigned top[25] = {0};
-        unsigned topn[25] = {0};
+        unsigned top[40] = {0};
+        unsigned topn[40] = {0};
         int n = 0;
         for (unsigned i = 0; i < g_import_count; i++) {
             unsigned c = __atomic_load_n(&g_imports[i].calls, __ATOMIC_RELAXED);
@@ -108,8 +108,8 @@ static void *hle_stats_thread(void *arg)
             g_prev_calls[i] = c;
             if (!d)
                 continue;
-            int at = n < 25 ? n++ : 24;
-            if (at == 24 && n == 25 && d <= topn[24])
+            int at = n < 40 ? n++ : 39;
+            if (at == 39 && n == 40 && d <= topn[39])
                 continue;
             while (at > 0 && topn[at - 1] < d) {
                 top[at] = top[at - 1];
