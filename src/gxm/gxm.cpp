@@ -8,6 +8,9 @@
 // the game owns (textures, surfaces) keep their documented 32-bit layout.
 #include <chrono>
 #include <thread>
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
 #include "gxm.h"
 
 #include <algorithm>
@@ -239,6 +242,54 @@ GLint g_ubo_align = 256;
 uint32_t g_frame;
 uint32_t g_draws, g_scenes; // since the last stats line
 uint32_t g_scene_draws; // draws in the current scene
+
+// DCRT_KMSG=1 (debugging): read new kernel log records and report Mali GPU
+// job faults ("job status 0x58", "GPU fault") against whatever GL work was
+// just waited for. Combined with DCRT_PER_DRAW=finish this names the draw
+// that faults; with DCRT_GL_FINISH=1, the scene.
+static int g_kmsg_fd = -2;
+uint32_t g_kmsg_faults;
+static bool kmsg_open() {
+    if (g_kmsg_fd == -2) {
+        g_kmsg_fd = -1;
+        if (env_flag("DCRT_KMSG")) {
+            g_kmsg_fd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (g_kmsg_fd < 0)
+                std::fprintf(stderr, "[dcrt] gxm: kmsg: cannot open /dev/kmsg (errno %d)\n", errno);
+            else {
+                lseek(g_kmsg_fd, 0, SEEK_END);
+                std::fprintf(stderr, "[dcrt] gxm: kmsg: watching for GPU faults\n");
+            }
+        }
+    }
+    return g_kmsg_fd >= 0;
+}
+// Returns the number of fault records read; logs each with `where`.
+uint32_t kmsg_check(const char *where) {
+    if (!kmsg_open())
+        return 0;
+    uint32_t n = 0;
+    char rec[2048];
+    for (;;) {
+        const ssize_t got = read(g_kmsg_fd, rec, sizeof rec - 1);
+        if (got < 0) {
+            if (errno == EPIPE) continue; // records were overwritten; keep reading
+            break; // EAGAIN: nothing new
+        }
+        rec[got] = 0;
+        const char *msg = std::strchr(rec, ';');
+        msg = msg ? msg + 1 : rec;
+        if (!std::strstr(msg, "job status 0x") && !std::strstr(msg, "GPU fault"))
+            continue;
+        char *nl = const_cast<char *>(std::strchr(msg, '\n'));
+        if (nl) *nl = 0;
+        n++;
+        g_kmsg_faults++;
+        std::fprintf(stderr, "[dcrt] gxm: gpu-fault at %s: %s\n", where, msg);
+    }
+    return n;
+}
+extern "C" void gxm_kmsg_check(const char *where) { kmsg_check(where); }
 std::vector<struct Context *> g_contexts;
 bool g_readback = env_flag("DCRT_GXM_READBACK");
 bool g_rehash = !std::getenv("DCRT_TEX_REHASH") || env_flag("DCRT_TEX_REHASH");
@@ -1144,7 +1195,10 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     static const uint32_t skip_vp = std::getenv("DCRT_SKIP_VP") ? std::strtoul(std::getenv("DCRT_SKIP_VP"), nullptr, 16) : 0;
     static const uint32_t skip_fp = std::getenv("DCRT_SKIP_FP") ? std::strtoul(std::getenv("DCRT_SKIP_FP"), nullptr, 16) : 0;
     static const bool skip_never = env_flag("DCRT_SKIP_NEVER");
-    if ((skip_vp && vp.program->binary_guid == skip_vp) || (skip_fp && fp.program->binary_guid == skip_fp)
+    static const bool skip_all = env_flag("DCRT_SKIP_ALL");
+    static const bool skip_tex = env_flag("DCRT_SKIP_TEX");
+    if (skip_all || (skip_tex && fp.textures_used.any())
+        || (skip_vp && vp.program->binary_guid == skip_vp) || (skip_fp && fp.program->binary_guid == skip_fp)
         || (skip_never && ctx->stencil_func == SCE_GXM_STENCIL_FUNC_NEVER))
         return 0;
 
@@ -1209,8 +1263,20 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     if (per_draw == 1)
         glFlush();
     else if (per_draw == 2 || (per_draw == 3 && uses_tex) || (per_draw == 4 && !uses_tex)
-        || (per_draw == 5 && (ctx->stencil_func == SCE_GXM_STENCIL_FUNC_NEVER || ctx->stencil_write_mask)))
+        || (per_draw == 5 && (ctx->stencil_func == SCE_GXM_STENCIL_FUNC_NEVER || ctx->stencil_write_mask))) {
         glFinish();
+        if (g_kmsg_fd != -1) {
+            char where[256];
+            std::snprintf(where, sizeof where,
+                "frame %u draw %u (vp %08x fp %08x prim %#x n %u mode %#x tex %d tex0 %08x %08x stencil f%u wm %#x)",
+                g_frame, g_scene_draws, vp.program->binary_guid, fp.program->binary_guid, prim, index_count, mode,
+                static_cast<int>(fp.textures_used.count()),
+                fp.textures_used[0] ? reinterpret_cast<const uint32_t *>(&ctx->textures[0])[1] : 0u,
+                fp.textures_used[0] ? reinterpret_cast<const uint32_t *>(&ctx->textures[0])[2] : 0u,
+                ctx->stencil_func >> 25, ctx->stencil_write_mask);
+            kmsg_check(where);
+        }
+    }
     else if (split_pass || (g_scene_draws <= 64 && (split_after >> (g_scene_draws - 1)) & 1)) {
         uint8_t one[4];
         glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, one);
@@ -1683,9 +1749,15 @@ static int hle_sceGxmEndScene(Context *ctx, const Notification *vertex_notify, c
         write_back(*ctx->target);
     if (ctx->target) {
         static const bool finish = env_flag("DCRT_GL_FINISH");
-        if (finish)
+        if (finish) {
             glFinish(); // debugging: wait for the scene to complete
-        else
+            if (g_kmsg_fd != -1) {
+                char where[96];
+                std::snprintf(where, sizeof where, "frame %u end scene %#x (%u draws)", g_frame,
+                    ctx->target->address, g_scene_draws);
+                kmsg_check(where);
+            }
+        } else
             glFlush(); // hand the scene to the GPU now
     }
     if (ctx->gl_held)
@@ -1796,9 +1868,10 @@ static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, co
         auto now = std::chrono::steady_clock::now();
         double secs = std::chrono::duration<double>(now - last).count();
         last = now;
-        GXM_LOG("frame %u: %u scenes, %u draws since last report, %zu textures, %zu surfaces, %.1f fps\n", g_frame,
-            g_scenes, g_draws, g_textures.size(), g_surfaces.size(),
-            (g_frame > 3 && secs > 0) ? 60.0 / secs : 0.0);
+        kmsg_check("frame report");
+        GXM_LOG("frame %u: %u scenes, %u draws since last report, %zu textures, %zu surfaces, %.1f fps, %u gpu faults seen\n",
+            g_frame, g_scenes, g_draws, g_textures.size(), g_surfaces.size(),
+            (g_frame > 3 && secs > 0) ? 60.0 / secs : 0.0, g_kmsg_faults);
         g_scenes = g_draws = 0;
     }
     if (g_display_cb)
@@ -1843,7 +1916,20 @@ int gxm_present_surface(const void *base, uint32_t width, uint32_t height) {
             video_gl_release();
         }
     }
+    if (g_kmsg_fd != -1 && !video_gl_acquire()) {
+        char where[64];
+        std::snprintf(where, sizeof where, "frame %u before present", g_frame);
+        kmsg_check(where);
+        video_gl_release();
+    }
     video_present_texture(it->second.texture, std::min(width, it->second.width), std::min(height, it->second.height));
+    if (g_kmsg_fd != -1 && !video_gl_acquire()) {
+        glFinish();
+        char where[64];
+        std::snprintf(where, sizeof where, "frame %u after present", g_frame);
+        kmsg_check(where);
+        video_gl_release();
+    }
     return 1;
 }
 
