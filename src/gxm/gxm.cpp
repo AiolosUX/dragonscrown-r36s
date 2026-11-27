@@ -1031,6 +1031,34 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
             GXM_LOG("  vertex uniforms (default %u floats, total %u, buffer %p):%s\n", vp.uniforms.sizes[def],
                 vp.uniforms.total, ctx->vertex_default, line.c_str());
         }
+        {
+            std::string line;
+            char buf[32];
+            const uint32_t def = SCE_GXM_DEFAULT_UNIFORM_BUFFER_CONTAINER_INDEX;
+            const float *u = static_cast<const float *>(ctx->fragment_default);
+            const uint32_t n = u ? std::min<uint32_t>(fp.uniforms.sizes[def], 32) : 0;
+            for (uint32_t k = 0; k < n; k++) {
+                std::snprintf(buf, sizeof buf, " %g", u[k]);
+                line += buf;
+            }
+            GXM_LOG("  fragment uniforms (default %u floats, total %u, buffer %p):%s\n", fp.uniforms.sizes[def],
+                fp.uniforms.total, ctx->fragment_default, line.c_str());
+            GXM_LOG("  state: depth %s func %d write %d stencil func %d ref %u masks %#x/%#x cull %d blend %d"
+                    " mask %#x cfunc %d afunc %d csrc %d cdst %d asrc %d adst %d colour fmt %#x\n",
+                ctx->has_depth ? "yes" : "no", static_cast<int>(ctx->depth_func), static_cast<int>(ctx->depth_write),
+                static_cast<int>(ctx->stencil_func), ctx->stencil_ref, ctx->stencil_compare_mask, ctx->stencil_write_mask,
+                static_cast<int>(ctx->cull_mode), fp.has_blend ? 1 : 0, fp.has_blend ? fp.blend.colorMask : 0xF,
+                fp.has_blend ? fp.blend.colorFunc : 0, fp.has_blend ? fp.blend.alphaFunc : 0,
+                fp.has_blend ? fp.blend.colorSrc : 0, fp.has_blend ? fp.blend.colorDst : 0,
+                fp.has_blend ? fp.blend.alphaSrc : 0, fp.has_blend ? fp.blend.alphaDst : 0,
+                ctx->has_color ? ctx->color.colorFormat : 0);
+            for (int i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; i++) {
+                if (!fp.textures_used[i])
+                    continue;
+                const uint32_t *w = reinterpret_cast<const uint32_t *>(&ctx->textures[i]);
+                GXM_LOG("  texture unit %d words %08x %08x %08x %08x\n", i, w[0], w[1], w[2], w[3]);
+            }
+        }
     }
 
     g_draws++;

@@ -241,6 +241,50 @@ int main(int argc, char **argv) {
         failures++;
     }
 
+    // Scene 4: an 8x8 swizzled UBC3 (DXT5) texture of four solid blocks,
+    // the format Dragon's Crown uses, drawn opaque over the whole surface.
+    auto *bc = static_cast<uint8_t *>(guest_alloc(4096));
+    const uint16_t block_rgb565[4] = { 0xF800, 0x07E0, 0x001F, 0xFFFF }; // red, green, blue, white
+    for (int b = 0; b < 4; b++) {
+        uint8_t *blk = bc + b * 16;
+        blk[0] = 255; blk[1] = 255; // alpha endpoints; alpha indices 0
+        std::memcpy(blk + 8, &block_rgb565[b], 2);
+        std::memcpy(blk + 10, &block_rgb565[b], 2); // colour indices 0
+    }
+    alignas(16) SceGxmTexture bctex;
+    CALL("sceGxmTextureInitSwizzled", int (*)(void *, const void *, uint32_t, uint32_t, uint32_t, uint32_t), &bctex, bc,
+        SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR, 8, 8, 1);
+    r = CALL("sceGxmBeginScene", Begin, ctx, 0, rt, nullptr, nullptr, nullptr, color_surface, depth_surface);
+    CALL("sceGxmSetVertexProgram", void (*)(void *, void *), ctx, tex_vp);
+    CALL("sceGxmSetFragmentProgram", void (*)(void *, void *), ctx, tex_fp);
+    CALL("sceGxmReserveVertexDefaultUniformBuffer", Reserve, ctx, &ub);
+    CALL("sceGxmSetUniformDataF", SetUniform, ub, param(tex_v, "wvp"), 0, 16, wvp);
+    CALL("sceGxmSetFragmentTexture", int (*)(void *, uint32_t, const void *), ctx, 0, &bctex);
+    CALL("sceGxmSetVertexStream", int (*)(void *, uint32_t, const void *), ctx, 0, tex_verts);
+    r |= CALL("sceGxmDraw", Draw, ctx, SCE_GXM_PRIMITIVE_TRIANGLE_STRIP, SCE_GXM_INDEX_FORMAT_U16, indices, 4);
+    r |= CALL("sceGxmEndScene", int (*)(void *, const void *, const void *), ctx, nullptr, nullptr);
+    gxm_read_surface(fb);
+    std::printf("scene 4 returned %#x\n", r);
+    {
+        const int pts[4][2] = { { 10, 10 }, { 50, 10 }, { 10, 50 }, { 50, 50 } };
+        const uint32_t want[4] = { 0xFF0000FF, 0xFF00FF00, 0xFFFF0000, 0xFFFFFFFF };
+        bool seen[4] = {};
+        for (auto &pt : pts) {
+            uint32_t px;
+            std::memcpy(&px, fb + (pt[1] * STRIDE + pt[0]) * 4, 4);
+            int match = -1;
+            for (int k = 0; k < 4; k++)
+                if (px == want[k]) match = k;
+            std::printf("%s UBC3 at (%d,%d): got %08x\n", match >= 0 ? "ok  " : "FAIL", pt[0], pt[1], px);
+            if (match < 0) failures++;
+            else seen[match] = true;
+        }
+        if (!(seen[0] && seen[1] && seen[2] && seen[3])) {
+            std::printf("FAIL UBC3 blocks not all distinct\n");
+            failures++;
+        }
+    }
+
     // Flip: the surface is shown from GL.
     const int shown = gxm_present_surface(fb, W, H);
     std::printf("%s present from GL\n", shown ? "ok  " : "FAIL");
