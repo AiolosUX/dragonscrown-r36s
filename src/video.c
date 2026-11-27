@@ -67,7 +67,9 @@ SDL_FUNCS(X)
     X(void, glClear, (GLbitfield))                                          \
     X(void, glDisable, (GLenum))                                            \
     X(void, glDrawArrays, (GLenum, GLint, GLsizei))                         \
-    X(void, glActiveTexture, (GLenum))
+    X(void, glActiveTexture, (GLenum))                                      \
+    X(void, glColorMask, (GLboolean, GLboolean, GLboolean, GLboolean))      \
+    X(const GLubyte *, glGetString, (GLenum))
 
 #define X(ret, name, args) static ret(GL_APIENTRY *p_##name) args;
 GL_FUNCS(X)
@@ -81,6 +83,12 @@ static SDL_Window *g_window;
 static SDL_GLContext g_ctx;
 static SDL_GameController *g_pad;
 static GLuint g_tex, g_prog;
+static int g_gles3;
+/* The GL context can be current in one thread at a time. Users take it
+ * with video_gl_acquire (it nests) and give it back with video_gl_release,
+ * which also lets another thread take it. */
+static pthread_mutex_t g_gl_mutex;
+static int g_gl_depth;
 static uint32_t g_tex_w, g_tex_h;
 static VideoPad g_state = {0, 128, 128, 128, 128};
 
@@ -161,6 +169,10 @@ int video_init(void)
         return g_active ? 0 : -1;
     }
     g_tried = 1;
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&g_gl_mutex, &attr);
     const char *hl = getenv("DCRT_HEADLESS");
     if ((hl && *hl == '1') || load_sdl()) {
         pthread_mutex_unlock(&g_lock);
@@ -172,13 +184,28 @@ int video_init(void)
         return -1;
     }
     p_SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
-    p_SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
-    p_SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    p_SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    p_SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
     p_SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    p_SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
+    p_SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
     g_window = p_SDL_CreateWindow("Dragon's Crown", SDL_WINDOWPOS_UNDEFINED,
                                   SDL_WINDOWPOS_UNDEFINED, 960, 544,
                                   SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN_DESKTOP);
-    if (!g_window || !(g_ctx = p_SDL_GL_CreateContext(g_window)) || load_gl()) {
+    if (g_window) {
+        g_ctx = p_SDL_GL_CreateContext(g_window);
+        g_gles3 = g_ctx != NULL;
+        if (!g_ctx) {
+            /* No OpenGL ES 3.1: the game cannot be drawn, but frames the
+             * game writes itself can still be shown. */
+            fprintf(stderr, "[dcrt] video: no OpenGL ES 3.1 context (%s), trying ES 2\n",
+                    p_SDL_GetError());
+            p_SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+            p_SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+            g_ctx = p_SDL_GL_CreateContext(g_window);
+        }
+    }
+    if (!g_window || !g_ctx || load_gl()) {
         fprintf(stderr, "[dcrt] video: window/GL setup failed: %s\n", p_SDL_GetError());
         pthread_mutex_unlock(&g_lock);
         return -1;
@@ -199,14 +226,45 @@ int video_init(void)
     p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     int w, h;
     p_SDL_GL_GetDrawableSize(g_window, &w, &h);
-    fprintf(stderr, "[dcrt] video: window %dx%d, OpenGL ES 2\n", w, h);
+    fprintf(stderr, "[dcrt] video: window %dx%d, %s\n", w, h,
+            (const char *)p_glGetString(GL_VERSION));
+    fprintf(stderr, "[dcrt] video: renderer %s\n", (const char *)p_glGetString(GL_RENDERER));
     open_controller();
+    p_SDL_GL_MakeCurrent(g_window, NULL);
     g_active = 1;
     pthread_mutex_unlock(&g_lock);
     return 0;
 }
 
 int video_active(void) { return g_active; }
+
+int video_gles3(void) { return g_active && g_gles3; }
+
+void *video_gl_proc(const char *name)
+{
+    return g_active ? p_SDL_GL_GetProcAddress(name) : NULL;
+}
+
+int video_gl_acquire(void)
+{
+    if (!g_active)
+        return -1;
+    pthread_mutex_lock(&g_gl_mutex);
+    if (g_gl_depth++ == 0 && p_SDL_GL_MakeCurrent(g_window, g_ctx)) {
+        fprintf(stderr, "[dcrt] video: MakeCurrent failed: %s\n", p_SDL_GetError());
+        g_gl_depth--;
+        pthread_mutex_unlock(&g_gl_mutex);
+        return -1;
+    }
+    return 0;
+}
+
+void video_gl_release(void)
+{
+    if (--g_gl_depth == 0)
+        p_SDL_GL_MakeCurrent(g_window, NULL);
+    pthread_mutex_unlock(&g_gl_mutex);
+}
 
 /* ---- input ------------------------------------------------------------- */
 
@@ -296,14 +354,66 @@ void video_read_pad(VideoPad *pad)
 
 /* ---- presentation ------------------------------------------------------ */
 
+/* Draws tex (row 0 at the top of the picture) letterboxed and swaps.
+ * Resets the state the GXM renderer may have left. GL acquired, g_lock
+ * held. */
+static void draw_and_swap(GLuint tex, uint32_t width, uint32_t height)
+{
+    int w, h;
+    p_SDL_GL_GetDrawableSize(g_window, &w, &h);
+    /* Letterbox the 960x544 image into the screen, keeping its shape. */
+    int vw = w, vh = (int)((int64_t)w * height / width);
+    if (vh > h) {
+        vh = h;
+        vw = (int)((int64_t)h * width / height);
+    }
+    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    p_glDisable(GL_BLEND);
+    p_glDisable(GL_DEPTH_TEST);
+    p_glDisable(GL_STENCIL_TEST);
+    p_glDisable(GL_SCISSOR_TEST);
+    p_glDisable(GL_CULL_FACE);
+    p_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    p_glViewport(0, 0, w, h);
+    p_glClearColor(0, 0, 0, 1);
+    p_glClear(GL_COLOR_BUFFER_BIT);
+    p_glViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
+    /* DCRT_VIDEO_TEST=1 paints a slowly cycling colour instead of the
+     * picture, to check presentation on its own. */
+    static int test = -1;
+    static unsigned frame;
+    if (test < 0) {
+        const char *t = getenv("DCRT_VIDEO_TEST");
+        test = t && *t == '1';
+    }
+    if (test) {
+        float f = (float)(frame++ % 180) / 180.0f;
+        p_glClearColor(f, 0.3f, 1.0f - f, 1);
+        p_glClear(GL_COLOR_BUFFER_BIT);
+    } else {
+        p_glUseProgram(g_prog);
+        p_glUniform1i(p_glGetUniformLocation(g_prog, "tex"), 0);
+        p_glActiveTexture(GL_TEXTURE0);
+        p_glBindTexture(GL_TEXTURE_2D, tex);
+        p_glBindBuffer(GL_ARRAY_BUFFER, 0);
+        static const float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+        p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
+        p_glEnableVertexAttribArray(0);
+        p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    }
+    p_SDL_GL_SwapWindow(g_window);
+    pump();
+}
+
 void video_present(const void *base, uint32_t pitch, uint32_t width,
                    uint32_t height, uint32_t format)
 {
     if (!g_active || !base || !width || !height)
         return;
+    if (video_gl_acquire())
+        return;
     pthread_mutex_lock(&g_lock);
-    /* The context follows whichever thread presents. */
-    p_SDL_GL_MakeCurrent(g_window, g_ctx);
+    p_glActiveTexture(GL_TEXTURE0);
     p_glBindTexture(GL_TEXTURE_2D, g_tex);
     if (width != g_tex_w || height != g_tex_h) {
         p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)width, (GLsizei)height, 0,
@@ -323,48 +433,17 @@ void video_present(const void *base, uint32_t pitch, uint32_t width,
                                   GL_UNSIGNED_BYTE, (const uint8_t *)base + 4u * pitch * y);
         }
     }
-    int w, h;
-    p_SDL_GL_GetDrawableSize(g_window, &w, &h);
-    /* Letterbox the 960x544 image into the screen, keeping its shape. */
-    int vw = w, vh = (int)((int64_t)w * height / width);
-    if (vh > h) {
-        vh = h;
-        vw = (int)((int64_t)h * width / height);
-    }
-    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    p_glViewport(0, 0, w, h);
-    p_glClearColor(0, 0, 0, 1);
-    p_glClear(GL_COLOR_BUFFER_BIT);
-    p_glViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
-    /* DCRT_VIDEO_TEST=1 paints a slowly cycling colour instead of the
-     * framebuffer, to check presentation before the renderer exists. */
-    static int test = -1;
-    static unsigned frame;
-    if (test < 0) {
-        const char *t = getenv("DCRT_VIDEO_TEST");
-        test = t && *t == '1';
-    }
-    if (test) {
-        float f = (float)(frame++ % 180) / 180.0f;
-        p_glClearColor(f, 0.3f, 1.0f - f, 1);
-        p_glClear(GL_COLOR_BUFFER_BIT);
-        p_SDL_GL_SwapWindow(g_window);
-        pump();
-        pthread_mutex_unlock(&g_lock);
-        return;
-    }
-    p_glDisable(GL_BLEND);
-    p_glDisable(GL_DEPTH_TEST);
-    p_glDisable(GL_SCISSOR_TEST);
-    p_glUseProgram(g_prog);
-    p_glUniform1i(p_glGetUniformLocation(g_prog, "tex"), 0);
-    p_glActiveTexture(GL_TEXTURE0);
-    p_glBindBuffer(GL_ARRAY_BUFFER, 0);
-    static const float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
-    p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
-    p_glEnableVertexAttribArray(0);
-    p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    p_SDL_GL_SwapWindow(g_window);
-    pump();
+    draw_and_swap(g_tex, width, height);
     pthread_mutex_unlock(&g_lock);
+    video_gl_release();
+}
+
+void video_present_texture(unsigned tex, uint32_t width, uint32_t height)
+{
+    if (!g_active || !tex || !width || !height || video_gl_acquire())
+        return;
+    pthread_mutex_lock(&g_lock);
+    draw_and_swap(tex, width, height);
+    pthread_mutex_unlock(&g_lock);
+    video_gl_release();
 }
