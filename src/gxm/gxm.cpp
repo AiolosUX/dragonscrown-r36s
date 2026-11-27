@@ -1098,6 +1098,14 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     glDrawElements(primitive_mode(prim), static_cast<GLsizei>(index_count),
         index_size == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, reinterpret_cast<const void *>(index_at));
 
+    // DCRT_SPLIT_PASS=1 (debugging): end the render pass after every draw
+    // by reading one pixel back, to tell driver batching problems apart.
+    static const bool split_pass = env_flag("DCRT_SPLIT_PASS");
+    if (split_pass) {
+        uint8_t one[4];
+        glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, one);
+    }
+
     // DCRT_DRAW_PROBE=N: for every draw of frame N, read the surface back and
     // log how much of it is non-black, with the draw's stencil/blend state.
     static const long probe_frame = std::getenv("DCRT_DRAW_PROBE") ? std::atol(std::getenv("DCRT_DRAW_PROBE")) : -1;
