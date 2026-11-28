@@ -2877,9 +2877,16 @@ int gxm_present_surface(const void *base, uint32_t width, uint32_t height) {
     // DCRT_DUMP_FRAMES=300,900 writes those presented frames to frameN.ppm
     // in the working directory, to see what the GPU drew.
     static const char *dump = std::getenv("DCRT_DUMP_FRAMES");
-    if (dump) {
-        bool want = false;
-        for (const char *p = dump; *p;) {
+    // A file named dcrt_shot in the working directory asks for the next
+    // frame (checked every 30 frames); it is removed once written.
+    bool shot = false;
+    if (g_frame % 30 == 0 && access("dcrt_shot", F_OK) == 0) {
+        shot = true;
+        unlink("dcrt_shot");
+    }
+    if (dump || shot) {
+        bool want = shot;
+        for (const char *p = dump ? dump : ""; *p;) {
             char *end;
             unsigned long n = std::strtoul(p, &end, 10);
             if (end == p) break;

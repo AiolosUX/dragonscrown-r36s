@@ -374,7 +374,7 @@ static int hle_scePvfGetCharImageRect(uint32_t font, uint16_t code, uint16_t *re
     return 0;
 }
 
-/* Draws the glyph with its top left corner at (x64, y64) / 64 in the
+/* Draws the glyph with its pen (baseline origin) at (x64, y64) / 64 in the
  * game's buffer, clipped to the buffer's rectangle. */
 static int hle_scePvfGetCharGlyphImage(uint32_t font, uint16_t code, const ImageBuffer *ib)
 {
@@ -395,7 +395,12 @@ static int hle_scePvfGetCharGlyphImage(uint32_t font, uint16_t code, const Image
             fprintf(stderr, "[dcrt] pvf: glyph %#x format %u at %d,%d (64ths) into %ux%u, %u bytes a line; bitmap %ux%u\n",
                     code, ib->format, ib->x64, ib->y64, ib->width, ib->height, ib->bytes_per_line, bm->width, bm->rows);
     }
-    const int x0 = ib->x64 >> 6, y0 = ib->y64 >> 6;
+    /* The position is the pen on the baseline (the game asks for 1.98,
+     * 20.98 in a 22x22 cell), so the bitmap's corner is offset by the
+     * glyph's bearings. Drawing the corner at the pen left only the top row
+     * of each letter inside the cell: lines and dots. */
+    const FT_GlyphSlot gs = f->face->glyph;
+    const int x0 = ((ib->x64 + 32) >> 6) + gs->bitmap_left, y0 = ((ib->y64 + 32) >> 6) - gs->bitmap_top;
     for (unsigned y = 0; y < bm->rows; y++) {
         const int dy = y0 + (int)y;
         if (dy < 0 || dy >= ib->height)
