@@ -32,6 +32,7 @@
     X(PFNGLDELETEFRAMEBUFFERSPROC, glDeleteFramebuffers)                   \
     X(PFNGLBINDFRAMEBUFFERPROC, glBindFramebuffer)                         \
     X(PFNGLCOPYTEXSUBIMAGE2DPROC, glCopyTexSubImage2D)                     \
+    X(PFNGLCOMPRESSEDTEXIMAGE2DPROC, glCompressedTexImage2D)               \
     X(PFNGLFRAMEBUFFERTEXTURE2DPROC, glFramebufferTexture2D)               \
     X(PFNGLFRAMEBUFFERRENDERBUFFERPROC, glFramebufferRenderbuffer)         \
     X(PFNGLCHECKFRAMEBUFFERSTATUSPROC, glCheckFramebufferStatus)           \
