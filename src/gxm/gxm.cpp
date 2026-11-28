@@ -2036,7 +2036,20 @@ void batch_flush() {
             if (b.has_stream[i])
                 s_at[i] = put(b.streams[i].data(), b.streams[i].size(), 16);
         const size_t id_at = put(b.ids.data(), b.ids.size() * 4, 16);
-        const size_t i_at = put(b.indices.data(), b.indices.size() * 4, 16);
+        // 16-bit indices when they fit, and the index range given to GL:
+        // without it the Mali driver reads every index to find the range.
+        static const bool range_draws = !std::getenv("DCRT_RANGE_DRAWS") || env_flag("DCRT_RANGE_DRAWS");
+        const bool i16 = range_draws && b.vertices <= 65536;
+        static std::vector<uint16_t> i16s;
+        size_t i_at;
+        if (i16) {
+            i16s.resize(b.indices.size());
+            for (size_t k = 0; k < b.indices.size(); k++)
+                i16s[k] = static_cast<uint16_t>(b.indices[k]);
+            i_at = put(i16s.data(), i16s.size() * 2, 16);
+        } else {
+            i_at = put(b.indices.data(), b.indices.size() * 4, 16);
+        }
         prof_mark(PROF_F_PACK, tm);
         const GLuint buf = g_vertex_ring.take_buffer();
         glBindBuffer(GL_ARRAY_BUFFER, buf);
@@ -2049,8 +2062,12 @@ void batch_flush() {
         bind_vertex_attributes(*b.vp, b.has_stream, s_buf, s_at, buf, id_at);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buf);
         prof_mark(PROF_F_SETUP, tm);
-        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(b.indices.size()), GL_UNSIGNED_INT,
-            reinterpret_cast<const void *>(i_at));
+        if (range_draws)
+            glDrawRangeElements(GL_TRIANGLES, 0, b.vertices ? b.vertices - 1 : 0, static_cast<GLsizei>(b.indices.size()),
+                i16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, reinterpret_cast<const void *>(i_at));
+        else
+            glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(b.indices.size()), GL_UNSIGNED_INT,
+                reinterpret_cast<const void *>(i_at));
         prof_mark(PROF_F_DRAW, tm);
         g_batched_draws += b.draws;
         g_batch_flushes++;
@@ -2611,8 +2628,13 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
         auto tm = std::chrono::steady_clock::now();
         pack_upload();
         prof_mark(PROF_U_PACK, tm);
-        glDrawElements(mode, static_cast<GLsizei>(count), index_size == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT,
-            reinterpret_cast<const void *>(index_at));
+        static const bool range_draws = !std::getenv("DCRT_RANGE_DRAWS") || env_flag("DCRT_RANGE_DRAWS");
+        if (range_draws)
+            glDrawRangeElements(mode, 0, max_index, static_cast<GLsizei>(count),
+                index_size == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, reinterpret_cast<const void *>(index_at));
+        else
+            glDrawElements(mode, static_cast<GLsizei>(count), index_size == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT,
+                reinterpret_cast<const void *>(index_at));
         prof_mark(PROF_U_DRAW, tm);
     }
 

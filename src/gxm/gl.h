@@ -61,6 +61,7 @@
     X(PFNGLENABLEVERTEXATTRIBARRAYPROC, glEnableVertexAttribArray)         \
     X(PFNGLDISABLEVERTEXATTRIBARRAYPROC, glDisableVertexAttribArray)       \
     X(PFNGLDRAWELEMENTSPROC, glDrawElements)                               \
+    X(PFNGLDRAWRANGEELEMENTSPROC, glDrawRangeElements)                     \
     X(PFNGLVIEWPORTPROC, glViewport)                                       \
     X(PFNGLSCISSORPROC, glScissor)                                         \
     X(PFNGLENABLEPROC, glEnable)                                           \
