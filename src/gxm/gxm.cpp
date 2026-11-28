@@ -321,7 +321,8 @@ uint32_t kmsg_check(const char *where) {
     return n;
 }
 extern "C" void gxm_kmsg_check(const char *where) { kmsg_check(where); }
-extern "C" void dc_reinstall_fault_handlers(const char *when);
+// From main.c; absent in the desktop renderer test.
+extern "C" __attribute__((weak)) void dc_reinstall_fault_handlers(const char *when);
 std::vector<struct Context *> g_contexts;
 bool g_readback = env_flag("DCRT_GXM_READBACK");
 bool g_rehash = !std::getenv("DCRT_TEX_REHASH") || env_flag("DCRT_TEX_REHASH");
@@ -3314,7 +3315,8 @@ int gxm_present_surface(const void *base, uint32_t width, uint32_t height) {
     if (g_frame <= 2 || g_frame % 300 == 0) {
         char when[32];
         std::snprintf(when, sizeof when, "frame %u", g_frame);
-        dc_reinstall_fault_handlers(when);
+        if (dc_reinstall_fault_handlers)
+            dc_reinstall_fault_handlers(when);
     }
     if (!g_gl_ok)
         return 0;

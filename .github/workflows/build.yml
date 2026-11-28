@@ -15,7 +15,7 @@ jobs:
           sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
           printf 'Types: deb\nURIs: http://ports.ubuntu.com/ubuntu-ports\nSuites: noble noble-updates\nComponents: main universe\nArchitectures: armhf\n' | sudo tee /etc/apt/sources.list.d/ports-armhf.sources
           sudo apt-get update
-          sudo apt-get install -y cmake zlib1g-dev gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf zlib1g-dev:armhf libsdl2-dev:armhf libgles-dev:armhf qemu-user python3
+          sudo apt-get install -y cmake zlib1g-dev gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf zlib1g-dev:armhf libsdl2-dev:armhf libgles-dev:armhf libfreetype-dev:armhf qemu-user python3
       - name: Build host tools
         run: cmake -S . -B build && cmake --build build -j
       - name: Shader translator test
@@ -36,7 +36,7 @@ jobs:
       - name: Install
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake zlib1g-dev libsdl2-dev libgles-dev libgl1-mesa-dri xvfb
+          sudo apt-get install -y cmake zlib1g-dev libsdl2-dev libgles-dev libfreetype-dev libgl1-mesa-dri xvfb
       - name: Build
         run: cmake -S . -B build -DDCRT_GXM_TEST=ON && cmake --build build -j
       - name: Renderer test
