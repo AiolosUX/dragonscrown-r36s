@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unordered_set>
+#include <set>
 #include "gxm.h"
 
 #include <algorithm>
@@ -1742,6 +1743,7 @@ std::string multitex_rewrite(const std::string &src, int unit) {
     std::string head = m.prefix().str() + decls;
     std::string body = m.suffix().str();
     std::string out;
+    std::set<std::string> used;
     size_t at = 0;
     for (;;) {
         const size_t n = body.find(name, at);
@@ -1778,17 +1780,42 @@ std::string multitex_rewrite(const std::string &src, int unit) {
         if (close == std::string::npos)
             return {};
         const std::string fn = body.substr(fs, open - fs), rest = body.substr(after, close - after);
-        std::string sel = "(";
-        for (int k = 0; k < MT_SLOTS; k++) {
-            const std::string call = fn + "(" + name + "_" + std::to_string(k) + rest + ")";
-            sel += k + 1 < MT_SLOTS ? "dc_tex == " + std::to_string(k) + " ? " + call + " : " : call;
-        }
-        sel += ")";
-        out += body.substr(at, fs - at) + sel;
+        // A helper per sampling function that branches on dc_tex: a chain
+        // of ?: let the compiler sample all slots for every pixel.
+        static const char *const known[] = {"texture", "textureLod", "textureGrad", "texelFetch", "textureSize",
+            "textureProj", "textureProjLod"};
+        if (std::find(std::begin(known), std::end(known), fn) == std::end(known))
+            return {};
+        used.insert(fn);
+        out += body.substr(at, fs - at) + "dc_" + fn + "(" + (rest.size() > 1 && rest[0] == ',' ? rest.substr(1) : rest) + ")";
         at = close + 1;
     }
     out += body.substr(at);
-    return head + out;
+    // Overloads for the sampler2D forms the translator writes.
+    struct Sig { const char *fn, *ret, *params, *args; };
+    static const Sig sigs[] = {
+        {"texture", "vec4", "highp vec2 c", "c"},
+        {"texture", "vec4", "highp vec2 c, float b", "c, b"},
+        {"textureLod", "vec4", "highp vec2 c, float l", "c, l"},
+        {"textureGrad", "vec4", "highp vec2 c, vec2 x, vec2 y", "c, x, y"},
+        {"texelFetch", "vec4", "ivec2 c, int l", "c, l"},
+        {"textureSize", "ivec2", "int l", "l"},
+        {"textureProj", "vec4", "highp vec3 c", "c"},
+        {"textureProj", "vec4", "highp vec4 c", "c"},
+        {"textureProjLod", "vec4", "highp vec3 c, float l", "c, l"},
+        {"textureProjLod", "vec4", "highp vec4 c, float l", "c, l"},
+    };
+    std::string helpers;
+    for (const Sig &g : sigs) {
+        if (!used.count(g.fn))
+            continue;
+        helpers += std::string(g.ret) + " dc_" + g.fn + "(" + g.params + ")\n{\n    switch (dc_tex) {\n";
+        for (int k = 0; k < MT_SLOTS; k++)
+            helpers += std::string("    ") + (k + 1 < MT_SLOTS ? "case " + std::to_string(k) + ":" : "default:") + " return "
+                + g.fn + "(" + name + "_" + std::to_string(k) + ", " + g.args + ");\n";
+        helpers += "    }\n}\n";
+    }
+    return head + helpers + out;
 }
 
 struct Batch {
