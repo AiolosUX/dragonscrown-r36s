@@ -190,6 +190,7 @@ struct FragmentProgram {
     UniformLayout uniforms;
     gxp::TextureInfo textures_used;
     std::unordered_map<uint64_t, GLuint> shaders; // by colour/texture formats
+    bool fetch_blend = false; // blends in the shader; emulated with GL blending
 };
 
 // ---- context ---------------------------------------------------------------
@@ -239,6 +240,7 @@ struct Context {
 bool g_gl_tried, g_gl_ok;
 bool g_fb_fetch; // GL_EXT_shader_framebuffer_fetch, or ARM's (g_fb_fetch_arm)
 bool g_fb_fetch_arm; // only GL_ARM_shader_framebuffer_fetch: shaders are rewritten
+bool g_fb_blend; // no usable fetch: in-shader blends become GL blending (ext_fetch_to_blend)
 
 // Time spent per frame-report period, in ns, shown with DCRT_TRACE_GXM=1.
 enum { PROF_DRAW, PROF_TEX_HASH, PROF_TEX_UPLOAD, PROF_SHADER, PROF_END_SCENE, PROF_PRESENT, PROF_COUNT };
@@ -309,6 +311,20 @@ std::vector<struct Context *> g_contexts;
 bool g_readback = env_flag("DCRT_GXM_READBACK");
 bool g_rehash = !std::getenv("DCRT_TEX_REHASH") || env_flag("DCRT_TEX_REHASH");
 
+// One buffer object per draw (DCRT_PACK=0: one per piece of data): the
+// draw's uniforms, vertex streams and indices are packed into one CPU
+// buffer and uploaded with a single glBufferData just before the draw call.
+// The Mali-G31 driver spent ~0.2 ms per draw on the 6-9 buffer objects a
+// draw used to make.
+struct DrawPack {
+    std::vector<uint8_t> data;
+    GLuint buffer = 0;
+    struct UboBind { GLuint binding; GLintptr offset; GLsizeiptr size; };
+    std::vector<UboBind> ubo_binds; // made after the upload: ES checks the range against the size
+};
+DrawPack g_pack;
+bool g_pack_on = !std::getenv("DCRT_PACK") || env_flag("DCRT_PACK");
+
 struct Ring {
     GLenum target;
     size_t size;
@@ -339,6 +355,18 @@ struct Ring {
         return m;
     }
 
+    GLuint take_buffer() {
+        GLuint b;
+        if (free_list.empty()) {
+            glGenBuffers(1, &b);
+        } else {
+            b = free_list.back();
+            free_list.pop_back();
+        }
+        return b;
+    }
+    void retire(GLuint b) { in_flight[g_frame % 4].push_back(b); }
+
     void frame_done(uint32_t frame) {
         auto &slot = in_flight[(frame + 1) % 4];
         free_list.insert(free_list.end(), slot.begin(), slot.end());
@@ -351,6 +379,17 @@ struct Ring {
     // glBufferSubData, Mali shadow-copies the whole buffer on every call).
     // When the buffer is full its storage is orphaned and writing restarts.
     size_t push(const void *data, size_t bytes, size_t alignment) {
+        if (mode() == 3 && g_pack_on) {
+            if (!g_pack.buffer)
+                g_pack.buffer = take_buffer();
+            const size_t at = align(g_pack.data.size(), std::max<size_t>(alignment, 4));
+            g_pack.data.resize(at + std::max<size_t>(bytes, 16));
+            if (bytes)
+                std::memcpy(g_pack.data.data() + at, data, bytes);
+            glBindBuffer(target, g_pack.buffer);
+            last = g_pack.buffer;
+            return at;
+        }
         if (mode() == 3) {
             GLuint b;
             if (free_list.empty()) {
@@ -405,6 +444,28 @@ struct Ring {
 Ring g_vertex_ring(GL_ARRAY_BUFFER, 8 << 20);
 Ring g_index_ring(GL_ELEMENT_ARRAY_BUFFER, 2 << 20);
 Ring g_uniform_ring(GL_UNIFORM_BUFFER, 4 << 20);
+
+void bind_ubo(GLuint binding, GLuint buffer, size_t offset, size_t size) {
+    if (g_pack_on && buffer == g_pack.buffer && buffer)
+        g_pack.ubo_binds.push_back({ binding, static_cast<GLintptr>(offset), static_cast<GLsizeiptr>(size) });
+    else
+        glBindBufferRange(GL_UNIFORM_BUFFER, binding, buffer, static_cast<GLintptr>(offset), static_cast<GLsizeiptr>(size));
+}
+
+// Uploads the packed data of the coming draw (see DrawPack).
+void pack_upload() {
+    if (!g_pack.buffer)
+        return;
+    glBindBuffer(GL_COPY_WRITE_BUFFER, g_pack.buffer);
+    glBufferData(GL_COPY_WRITE_BUFFER, static_cast<GLsizeiptr>(g_pack.data.size()), g_pack.data.data(),
+        GL_STREAM_DRAW);
+    for (const auto &u : g_pack.ubo_binds)
+        glBindBufferRange(GL_UNIFORM_BUFFER, u.binding, g_pack.buffer, u.offset, u.size);
+    g_pack.ubo_binds.clear();
+    g_vertex_ring.retire(g_pack.buffer);
+    g_pack.buffer = 0;
+    g_pack.data.clear();
+}
 
 struct Surface {
     uint32_t address = 0;
@@ -529,6 +590,7 @@ struct TextureEntry {
     uint64_t hash = 0;
     uint32_t size = 0;
     uint32_t checked_frame = ~0u;
+    uint64_t sample_hash = 0; // textures over 256 KB, see texture_sample_hash
     bool ok = false;
 };
 
@@ -558,6 +620,19 @@ uint64_t hash_memory(const void *data, size_t size) {
     for (; i < size; i++)
         a = (a ^ p[i]) * 0x01000193u;
     return (static_cast<uint64_t>(a) << 32) | (b ^ static_cast<uint32_t>(size));
+}
+
+// Textures over 256 KB are checked by sampling 1024 slices of 64 bytes
+// each frame (the game streams whole pictures in, which this catches), with
+// a full hash every 32 frames. A full check of every large texture each
+// frame cost 20-35 ms on the O30S. DCRT_TEX_FULLHASH=1 always hashes all.
+uint64_t texture_sample_hash(const uint8_t *p, size_t size) {
+    constexpr size_t slices = 1024, slice = 64;
+    uint64_t h = 0;
+    const size_t step = size / slices;
+    for (size_t i = 0; i < slices; i++)
+        h = (h * 1099511628211ull) ^ hash_memory(p + i * step, slice);
+    return h;
 }
 
 // Binds texture unit `unit` to the GL picture of a GXM texture.
@@ -613,12 +688,24 @@ void bind_texture(GLuint unit, const SceGxmTexture &t, const Surface *current_ta
     glBindTexture(e.target, e.texture);
     if (e.checked_frame != g_frame && (upload || g_rehash)) {
         e.checked_frame = g_frame;
-        uint64_t h;
+        static const bool full_hash = env_flag("DCRT_TEX_FULLHASH");
+        uint64_t h = e.hash;
+        bool changed = upload;
         {
             ProfTimer pt(PROF_TEX_HASH);
-            h = hash_memory(gptr<const void>(address), e.size);
+            const uint8_t *data = gptr<const uint8_t>(address);
+            const bool big = e.size > 256 * 1024 && !full_hash;
+            if (big) {
+                const uint64_t sh = texture_sample_hash(data, e.size);
+                changed |= sh != e.sample_hash;
+                e.sample_hash = sh;
+            }
+            if (!big || changed || g_frame % 32 == 0) {
+                h = hash_memory(data, e.size);
+                changed |= h != e.hash;
+            }
         }
-        if (h != e.hash || upload) {
+        if (changed) {
             ProfTimer pt(PROF_TEX_UPLOAD);
             e.hash = h;
             while (glGetError() != GL_NO_ERROR) {}
@@ -722,6 +809,44 @@ std::string ext_fetch_to_arm(std::string src, uint32_t guid) {
     return src;
 }
 
+// Rewrites a shader that blends with the surface colour itself (written
+// for GL_EXT_shader_framebuffer_fetch) for GL blending. The game's blends
+// are result = A + B * dst with one factor B for all channels (alpha:
+// B = 1 - a, additive: B = 1). The shader runs twice, with dst 0 and dst
+// 128/255 (not 1, so additive blends don't clamp), which gives A and B; it outputs A with alpha 1 - B, and GL blends with
+// ONE, ONE_MINUS_SRC_ALPHA. Destination alpha comes out slightly different.
+// A blend whose factor differs per channel (multiply) is not exact.
+std::string ext_fetch_to_blend(std::string src, uint32_t guid, bool &rewritten) {
+    rewritten = false;
+    if (src.find("GL_EXT_shader_framebuffer_fetch") == std::string::npos)
+        return src;
+    std::smatch m;
+    static const std::regex inout(R"(layout\(location = 0\) inout ((?:\w+ )*)vec4 (\w+);)");
+    if (!std::regex_search(src, m, inout))
+        return src;
+    const std::string name = m[2].str();
+    src = m.prefix().str() + "layout(location = 0) out " + m[1].str() + "vec4 " + name + ";\nvec4 dc_dst;"
+        + m.suffix().str();
+    src = std::regex_replace(src, std::regex(R"(#extension GL_EXT_shader_framebuffer_fetch\w* : \w+\n?)"), "");
+    src = std::regex_replace(src, std::regex(R"(gl_LastFragData\[0\])"), "dc_dst");
+    const size_t main_at = src.find("void main()");
+    const size_t brace = main_at == std::string::npos ? main_at : src.find('{', main_at);
+    if (brace == std::string::npos)
+        return src;
+    src.replace(main_at, std::string("void main()").size(), "void dc_main()");
+    src.insert(src.find('{', main_at) + 1, "\n    " + name + " = dc_dst;");
+    src += "\nvoid main()\n{\n"
+           "    dc_dst = vec4(0.0);\n    dc_main();\n    vec4 dc_a = " + name + ";\n"
+           "    dc_dst = vec4(128.0 / 255.0);\n    dc_main();\n"
+           "    vec3 dc_b = clamp((" + name + ".rgb - dc_a.rgb) * (255.0 / 128.0), 0.0, 1.0);\n"
+           "    " + name + " = vec4(dc_a.rgb, 1.0 - (dc_b.r + dc_b.g + dc_b.b) / 3.0);\n}\n";
+    rewritten = true;
+    static int logged;
+    if (logged++ < 8)
+        GXM_LOG("frag_%08x: in-shader blend turned into GL blending\n", guid);
+    return src;
+}
+
 GLuint fragment_shader(FragmentProgram &fp, const Context &ctx) {
     DcShaderHints hints{};
     hints.framebuffer_fetch = g_fb_fetch;
@@ -757,6 +882,11 @@ GLuint fragment_shader(FragmentProgram &fp, const Context &ctx) {
         src = std::regex_replace(src, std::regex(R"(void frag_init\(\)\s*\{[\s\S]*?\n\})"), "void frag_init()\n{\n}");
     if (!src.empty() && g_fb_fetch_arm)
         src = ext_fetch_to_arm(src, fp.program->binary_guid);
+    if (!src.empty() && g_fb_blend) {
+        bool rewritten;
+        src = ext_fetch_to_blend(src, fp.program->binary_guid, rewritten);
+        fp.fetch_blend |= rewritten;
+    }
     if (!src.empty()) {
         if (fs_lod)
             src = std::regex_replace(src, std::regex(R"(\btexture\((\w+), ([^;]*)\);)"), "textureLod($1, $2, 0.0);");
@@ -764,7 +894,7 @@ GLuint fragment_shader(FragmentProgram &fp, const Context &ctx) {
             src = std::regex_replace(src, std::regex(R"(\bdiscard;)"), "{}");
         if (fs_mediump)
             src = std::regex_replace(src, std::regex(R"(highp sampler)"), "mediump sampler");
-        if ((fs_lod || fs_nodiscard || fs_mediump || src.find("gl_LastFragColorARM") != std::string::npos) && env_flag("DCRT_SHADER_DUMP"))
+        if ((fs_lod || fs_nodiscard || fs_mediump || src.find("gl_LastFragColorARM") != std::string::npos || src.find("dc_main") != std::string::npos) && env_flag("DCRT_SHADER_DUMP"))
             std::fprintf(stderr, "---- rewritten frag_%08x\n%s\n", fp.program->binary_guid, src.c_str());
     }
     GLuint s = src.empty() ? 0 : compile(GL_FRAGMENT_SHADER, src, "fragment");
@@ -908,13 +1038,21 @@ bool gl_ready() {
             g_fb_fetch = ext && std::strstr(ext, "GL_EXT_shader_framebuffer_fetch") && !fetch_off;
             // The Mali-G31 driver (O30S) has only ARM's version, which reads
             // gl_LastFragColorARM instead of an inout colour output.
-            if (!g_fb_fetch && ext && std::strstr(ext, "GL_ARM_shader_framebuffer_fetch") && !fetch_off
-                && !(want_fetch && want_fetch[0] == 'e')) {
+            // ARM's fetch is correct but costs the Mali-G31 about 130 ms a
+            // frame at character select, so by default in-shader blends are
+            // turned into GL blending instead (DCRT_FB_FETCH=arm uses ARM's
+            // fetch, DCRT_FB_FETCH=0 blends against black).
+            const bool want_arm = want_fetch && !std::strcmp(want_fetch, "arm");
+            if (!g_fb_fetch && ext && std::strstr(ext, "GL_ARM_shader_framebuffer_fetch") && want_arm) {
                 g_fb_fetch = true;
                 g_fb_fetch_arm = true;
+            } else if (!g_fb_fetch && !fetch_off) {
+                g_fb_fetch = true;
+                g_fb_blend = true;
             }
             GXM_LOG("renderer ready (UBO align %d, max UBO %d bytes, vertex SSBOs %d, framebuffer fetch %s)\n",
-                g_ubo_align, maxubo, vssbo, g_fb_fetch_arm ? "yes (ARM)" : g_fb_fetch ? "yes" : "no");
+                g_ubo_align, maxubo, vssbo,
+                g_fb_fetch_arm ? "yes (ARM)" : g_fb_blend ? "emulated with GL blending" : g_fb_fetch ? "yes" : "no");
         }
     }
     return g_gl_ok;
@@ -1016,8 +1154,7 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
         if (default_buffer && u.offsets[def] != static_cast<uint32_t>(-1))
             std::memcpy(staging.data() + u.offsets[def] * 4, default_buffer, std::min<size_t>(u.sizes[def] * 4, UNIFORM_BYTES));
         const size_t at = g_uniform_ring.push(staging.data(), staging.size(), static_cast<size_t>(g_ubo_align));
-        glBindBufferRange(GL_UNIFORM_BUFFER, binding, g_uniform_ring.last, static_cast<GLintptr>(at),
-            static_cast<GLsizeiptr>(staging.size()));
+        bind_ubo(binding, g_uniform_ring.last, at, staging.size());
     };
     upload_uniforms(vp.uniforms, ctx->vertex_default, 0);
     upload_uniforms(fp.uniforms, ctx->fragment_default, 1);
@@ -1051,9 +1188,9 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     RenderFragInfo finfo{};
     finfo.res_multiplier = 1.0f;
     size_t at = g_uniform_ring.push(&vinfo, sizeof(vinfo), static_cast<size_t>(g_ubo_align));
-    glBindBufferRange(GL_UNIFORM_BUFFER, 2, g_uniform_ring.last, static_cast<GLintptr>(at), sizeof(vinfo));
+    bind_ubo(2, g_uniform_ring.last, at, sizeof(vinfo));
     at = g_uniform_ring.push(&finfo, sizeof(finfo), static_cast<size_t>(g_ubo_align));
-    glBindBufferRange(GL_UNIFORM_BUFFER, 3, g_uniform_ring.last, static_cast<GLintptr>(at), sizeof(finfo));
+    bind_ubo(3, g_uniform_ring.last, at, sizeof(finfo));
 
     // Region clip.
     switch (ctx->region_clip_mode) {
@@ -1135,6 +1272,11 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     } else {
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glDisable(GL_BLEND);
+    }
+    if (fp.fetch_blend) {
+        glEnable(GL_BLEND);
+        glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+        glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     }
 
     if (stencil_never)
@@ -1372,6 +1514,7 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
         count = static_cast<uint32_t>(fan.size());
     }
     const size_t index_at = g_index_ring.push(index_data, index_size * count, index_size);
+    pack_upload();
     glDrawElements(mode, static_cast<GLsizei>(count), index_size == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT,
         reinterpret_cast<const void *>(index_at));
 
