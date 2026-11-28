@@ -393,8 +393,11 @@ static void pump(void)
     VideoPad s = {0, 128, 128, 128, 128};
     if (g_pad) {
         static const struct { SDL_GameControllerButton sdl; uint32_t vita; } map[] = {
-            {SDL_CONTROLLER_BUTTON_A, B_CROSS},     {SDL_CONTROLLER_BUTTON_B, B_CIRCLE},
-            /* X and Y as their letters sit on the O30S (X top, Y left). */
+            /* PortMaster's controller lists name the buttons by their
+             * labels on Nintendo-style handhelds (A right, B bottom, X top,
+             * Y left), so this keeps the Vita's positions: A is Circle, B
+             * Cross, X Triangle, Y Square. */
+            {SDL_CONTROLLER_BUTTON_A, B_CIRCLE},    {SDL_CONTROLLER_BUTTON_B, B_CROSS},
             {SDL_CONTROLLER_BUTTON_X, B_TRIANGLE},  {SDL_CONTROLLER_BUTTON_Y, B_SQUARE},
             {SDL_CONTROLLER_BUTTON_BACK, B_SELECT}, {SDL_CONTROLLER_BUTTON_START, B_START},
             {SDL_CONTROLLER_BUTTON_LEFTSHOULDER, B_L},

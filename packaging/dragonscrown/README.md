@@ -8,13 +8,13 @@ Needs OpenGL ES 3.1. Saves go to `dragonscrown/save`.
 
 ## Controls
 
-A is Cross, B is Circle, X is Triangle and Y is Square.
+The buttons keep the Vita's positions: A is Circle, B is Cross, X is Triangle and Y is Square.
 
 | Button | Vita button |
 |--|--|
 |D-pad / Left stick|D-pad / Left stick|
 |Right stick|Right stick|
-|A / B / X / Y|Cross / Circle / Triangle / Square|
+|A / B / X / Y|Circle / Cross / Triangle / Square|
 |L1 / R1|L / R|
 |Select / Start|Select / Start|
 |Select + Start|Quit|
