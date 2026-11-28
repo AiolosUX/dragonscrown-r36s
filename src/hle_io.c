@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -169,6 +170,30 @@ static int write_slot(unsigned slot, const void *param)
     return n == sizeof(buf) ? 0 : -1;
 }
 
+/* Size of the files in the save folder (not sce_sys), in KB rounded up. */
+static uint32_t save_folder_kb(void)
+{
+    char host[1024];
+    if (map_path("savedata0:", host, sizeof(host)))
+        return 0;
+    DIR *d = opendir(host);
+    if (!d)
+        return 0;
+    uint64_t total = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.')
+            continue;
+        char path[1400];
+        snprintf(path, sizeof(path), "%s/%s", host, e->d_name);
+        struct stat st;
+        if (!stat(path, &st) && S_ISREG(st.st_mode))
+            total += (uint64_t)st.st_size;
+    }
+    closedir(d);
+    return (uint32_t)((total + 1023) / 1024);
+}
+
 static int hle_sceAppUtilSaveDataSlotGetParam(unsigned slot, void *param, const void *mount_point)
 {
     char host[1024];
@@ -178,15 +203,33 @@ static int hle_sceAppUtilSaveDataSlotGetParam(unsigned slot, void *param, const 
         return (int)APPUTIL_SLOT_NOT_FOUND;
     }
     if (param) {
-        memset(param, 0, SLOT_PARAM_SIZE);
+        uint8_t *p = param;
+        memset(p, 0, SLOT_PARAM_SIZE);
         FILE *f = fopen(host, "rb");
         if (f) {
-            size_t n = fread(param, 1, SLOT_PARAM_SIZE, f);
+            size_t n = fread(p, 1, SLOT_PARAM_SIZE, f);
             (void)n;
             fclose(f);
         }
-    }
-    fprintf(stderr, "[dcrt] apputil: slot %u param: found\n", slot);
+        /* The system, not the game, fills these on a Vita: status 0
+         * (available), sizeKB of the save folder, and the time of the
+         * last save as local SceDateTime. */
+        uint32_t status = 0, kb = save_folder_kb();
+        memcpy(p, &status, 4);
+        memcpy(p + 0x308, &kb, 4);
+        struct stat st;
+        if (!stat(host, &st)) {
+            struct tm tm;
+            localtime_r(&st.st_mtime, &tm);
+            uint16_t v[6] = {(uint16_t)(tm.tm_year + 1900), (uint16_t)(tm.tm_mon + 1), (uint16_t)tm.tm_mday,
+                             (uint16_t)tm.tm_hour, (uint16_t)tm.tm_min, (uint16_t)tm.tm_sec};
+            memcpy(p + 0x30C, v, 12);
+            memset(p + 0x318, 0, 4);
+        }
+        fprintf(stderr, "[dcrt] apputil: slot %u param: found, %u KB, userParam %d\n", slot, kb,
+                *(int32_t *)(p + 0x304));
+    } else
+        fprintf(stderr, "[dcrt] apputil: slot %u param: found\n", slot);
     return 0;
 }
 
