@@ -143,11 +143,22 @@ static FT_Face load_face(void)
     return NULL;
 }
 
+/* The game sizes a glyph cell to the character size and puts the baseline
+ * at the font's ascender, so the whole ascender-to-descender span has to
+ * fit in one em, as it does in the Vita's own fonts. Desktop fonts such as
+ * DejaVu span about 1.16 em, which cut off the tails of g, j, p, q and y,
+ * so they are scaled down to fit. */
 static void set_size(Font *f)
 {
-    if (f->face)
-        p_FT_Set_Char_Size(f->face, (FT_F26Dot6)lroundf(f->hsize * 64), (FT_F26Dot6)lroundf(f->vsize * 64),
-                           (FT_UInt)lroundf(f->lib->hres), (FT_UInt)lroundf(f->lib->vres));
+    if (!f->face)
+        return;
+    float k = 1.f;
+    const FT_Face fc = f->face;
+    const int span = (int)fc->ascender - (int)fc->descender;
+    if (fc->units_per_EM && span > (int)fc->units_per_EM)
+        k = (float)fc->units_per_EM / (float)span;
+    p_FT_Set_Char_Size(fc, (FT_F26Dot6)lroundf(f->hsize * k * 64), (FT_F26Dot6)lroundf(f->vsize * k * 64),
+                       (FT_UInt)lroundf(f->lib->hres), (FT_UInt)lroundf(f->lib->vres));
 }
 
 static void set_err(int32_t *err, int32_t v)
