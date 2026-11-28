@@ -237,7 +237,8 @@ struct Context {
 // ---- GL resources ----------------------------------------------------------
 
 bool g_gl_tried, g_gl_ok;
-bool g_fb_fetch; // GL_EXT_shader_framebuffer_fetch
+bool g_fb_fetch; // GL_EXT_shader_framebuffer_fetch, or ARM's (g_fb_fetch_arm)
+bool g_fb_fetch_arm; // only GL_ARM_shader_framebuffer_fetch: shaders are rewritten
 GLint g_ubo_align = 256;
 uint32_t g_frame;
 uint32_t g_draws, g_scenes; // since the last stats line
@@ -677,6 +678,32 @@ GLuint vertex_shader(VertexProgram &vp) {
     return vp.shader;
 }
 
+// Rewrites a shader written for GL_EXT_shader_framebuffer_fetch (an inout
+// colour output that starts as the surface's colour) for
+// GL_ARM_shader_framebuffer_fetch: a plain output, set from
+// gl_LastFragColorARM at the start of main().
+std::string ext_fetch_to_arm(std::string src, uint32_t guid) {
+    if (src.find("GL_EXT_shader_framebuffer_fetch") == std::string::npos)
+        return src;
+    src = std::regex_replace(src, std::regex(R"(#extension GL_EXT_shader_framebuffer_fetch : \w+)"),
+        "#extension GL_ARM_shader_framebuffer_fetch : require");
+    src = std::regex_replace(src, std::regex(R"(gl_LastFragData\[0\])"), "gl_LastFragColorARM");
+    std::smatch m;
+    static const std::regex inout(R"(layout\(location = 0\) inout ((?:\w+ )*)vec4 (\w+);)");
+    if (std::regex_search(src, m, inout)) {
+        const std::string name = m[2].str();
+        src = m.prefix().str() + "layout(location = 0) out " + m[1].str() + "vec4 " + name + ";" + m.suffix().str();
+        const size_t main_at = src.find("void main()");
+        const size_t brace = main_at == std::string::npos ? main_at : src.find('{', main_at);
+        if (brace != std::string::npos)
+            src.insert(brace + 1, "\n    " + name + " = gl_LastFragColorARM;");
+    }
+    static int logged;
+    if (logged++ < 4)
+        GXM_LOG("frag_%08x: framebuffer fetch rewritten for GL_ARM_shader_framebuffer_fetch\n", guid);
+    return src;
+}
+
 GLuint fragment_shader(FragmentProgram &fp, const Context &ctx) {
     DcShaderHints hints{};
     hints.framebuffer_fetch = g_fb_fetch;
@@ -709,6 +736,8 @@ GLuint fragment_shader(FragmentProgram &fp, const Context &ctx) {
     static const bool keep_face_discard = env_flag("DCRT_FS_FACE_DISCARD");
     if (!src.empty() && !keep_face_discard)
         src = std::regex_replace(src, std::regex(R"(void frag_init\(\)\s*\{[\s\S]*?\n\})"), "void frag_init()\n{\n}");
+    if (!src.empty() && g_fb_fetch_arm)
+        src = ext_fetch_to_arm(src, fp.program->binary_guid);
     if (!src.empty()) {
         if (fs_lod)
             src = std::regex_replace(src, std::regex(R"(\btexture\((\w+), ([^;]*)\);)"), "textureLod($1, $2, 0.0);");
@@ -716,7 +745,7 @@ GLuint fragment_shader(FragmentProgram &fp, const Context &ctx) {
             src = std::regex_replace(src, std::regex(R"(\bdiscard;)"), "{}");
         if (fs_mediump)
             src = std::regex_replace(src, std::regex(R"(highp sampler)"), "mediump sampler");
-        if ((fs_lod || fs_nodiscard || fs_mediump) && fp.textures_used.any() && env_flag("DCRT_SHADER_DUMP"))
+        if ((fs_lod || fs_nodiscard || fs_mediump || src.find("gl_LastFragColorARM") != std::string::npos) && env_flag("DCRT_SHADER_DUMP"))
             std::fprintf(stderr, "---- rewritten frag_%08x\n%s\n", fp.program->binary_guid, src.c_str());
     }
     GLuint s = src.empty() ? 0 : compile(GL_FRAGMENT_SHADER, src, "fragment");
@@ -856,10 +885,17 @@ bool gl_ready() {
             glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &maxubo);
             const char *ext = reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS));
             const char *want_fetch = std::getenv("DCRT_FB_FETCH");
-            g_fb_fetch = ext && std::strstr(ext, "GL_EXT_shader_framebuffer_fetch")
-                && !(want_fetch && want_fetch[0] == '0');
+            const bool fetch_off = want_fetch && want_fetch[0] == '0';
+            g_fb_fetch = ext && std::strstr(ext, "GL_EXT_shader_framebuffer_fetch") && !fetch_off;
+            // The Mali-G31 driver (O30S) has only ARM's version, which reads
+            // gl_LastFragColorARM instead of an inout colour output.
+            if (!g_fb_fetch && ext && std::strstr(ext, "GL_ARM_shader_framebuffer_fetch") && !fetch_off
+                && !(want_fetch && want_fetch[0] == 'e')) {
+                g_fb_fetch = true;
+                g_fb_fetch_arm = true;
+            }
             GXM_LOG("renderer ready (UBO align %d, max UBO %d bytes, vertex SSBOs %d, framebuffer fetch %s)\n",
-                g_ubo_align, maxubo, vssbo, g_fb_fetch ? "yes" : "no");
+                g_ubo_align, maxubo, vssbo, g_fb_fetch_arm ? "yes (ARM)" : g_fb_fetch ? "yes" : "no");
         }
     }
     return g_gl_ok;
