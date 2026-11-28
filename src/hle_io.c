@@ -97,7 +97,7 @@ static int trace_reads(void)
 static int hle_sceIoRead(int fd, void *buf, uint32_t size)
 {
     ssize_t n = read(fd, buf, size);
-    if (trace_reads())
+    if (getenv("DCRT_TRACE_IO"))
         fprintf(stderr, "[dcrt] io: read fd %d size %u -> %d\n", fd, size, (int)n);
     return n < 0 ? SCE_ERRNO(errno) : (int)n;
 }
