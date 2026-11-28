@@ -82,6 +82,9 @@ static void expect_pixel(const uint8_t *fb, int stride, int x, int y, uint32_t w
 }
 
 int main(int argc, char **argv) {
+    // The checks read pixels at full size: no reduced render scale.
+    setenv("DCRT_PERFORMANCE", "0", 1);
+    setenv("DCRT_RES_SCALE", "1", 1);
     const std::string dir = argc > 1 ? argv[1] : "tests/data/vita2d";
     const int W = 64, H = 64, STRIDE = 64;
 
