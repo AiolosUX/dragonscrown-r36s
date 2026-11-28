@@ -34,6 +34,9 @@
     X(Uint8, SDL_GameControllerGetButton, (SDL_GameController *, SDL_GameControllerButton)) \
     X(Sint16, SDL_GameControllerGetAxis, (SDL_GameController *, SDL_GameControllerAxis)) \
     X(int, SDL_GameControllerAddMappingsFromRW, (SDL_RWops *, int))         \
+    X(const char *, SDL_GameControllerName, (SDL_GameController *))         \
+    X(char *, SDL_GameControllerMapping, (SDL_GameController *))            \
+    X(void, SDL_free, (void *))                                             \
     X(SDL_RWops *, SDL_RWFromFile, (const char *, const char *))            \
     X(const Uint8 *, SDL_GetKeyboardState, (int *))
 
@@ -170,13 +173,40 @@ static const char *k_fs_overlay =
 
 static void open_controller(void)
 {
+    /* SDL's built-in mapping for some handheld pads (the O30S's GO-Super
+     * Gamepad) leaves out Select and Start. PortMaster launchers pass the
+     * right one in SDL_GAMECONTROLLERCONFIG; without it, read the
+     * firmware's controller list. DCRT_GAMECONTROLLERDB names another. */
     const char *db = getenv("DCRT_GAMECONTROLLERDB");
-    if (db)
-        p_SDL_GameControllerAddMappingsFromRW(p_SDL_RWFromFile(db, "rb"), 1);
+    static const char *const dbs[] = {
+        "/opt/inttools/gamecontrollerdb.txt",
+        "/opt/system/Tools/PortMaster/gamecontrollerdb.txt",
+        "/opt/tools/PortMaster/gamecontrollerdb.txt",
+        "/roms/ports/PortMaster/gamecontrollerdb.txt",
+        "/usr/share/sdl2/gamecontrollerdb.txt",
+        NULL,
+    };
+    const char *env = getenv("SDL_GAMECONTROLLERCONFIG");
+    for (int i = 0; !db && !(env && *env) && dbs[i]; i++)
+        if (access(dbs[i], R_OK) == 0)
+            db = dbs[i];
+    if (db) {
+        SDL_RWops *rw = p_SDL_RWFromFile(db, "rb");
+        int n = rw ? p_SDL_GameControllerAddMappingsFromRW(rw, 1) : -1;
+        fprintf(stderr, "[dcrt] video: %d controller mappings from %s\n", n, db);
+    }
     for (int i = 0; i < p_SDL_NumJoysticks() && !g_pad; i++)
         if (p_SDL_IsGameController(i))
             g_pad = p_SDL_GameControllerOpen(i);
-    fprintf(stderr, "[dcrt] video: %s\n", g_pad ? "controller opened" : "no controller found");
+    if (!g_pad) {
+        fprintf(stderr, "[dcrt] video: no controller found\n");
+        return;
+    }
+    char *m = p_SDL_GameControllerMapping(g_pad);
+    fprintf(stderr, "[dcrt] video: controller \"%s\", mapping %s\n", p_SDL_GameControllerName(g_pad),
+            m ? m : "?");
+    if (m)
+        p_SDL_free(m);
 }
 
 int video_init(void)
