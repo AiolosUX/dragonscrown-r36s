@@ -5,9 +5,11 @@
  * paces the game's sound thread. Without an audio device the port still
  * keeps time by sleeping for one buffer's length.
  *
- * DCRT_AUDIO=0 turns real output off (timing only).
+ * DCRT_AUDIO=0 turns real output off (timing only). DCRT_AUDIO_STATS=1
+ * logs the peak and RMS level of port 0 every five seconds.
  */
 #include <dlfcn.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -172,6 +174,36 @@ static void sleep_buffer(Port *p)
     clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &p->next, NULL);
 }
 
+static void level_stats(const Port *p, int id, const int16_t *buf)
+{
+    static int on = -1;
+    static double sum;
+    static int peak;
+    static uint64_t samples, nonzero;
+    if (on < 0) {
+        const char *e = getenv("DCRT_AUDIO_STATS");
+        on = e && *e && *e != '0';
+    }
+    if (!on || id != 0)
+        return;
+    const uint32_t n = p->len * (uint32_t)p->channels;
+    for (uint32_t i = 0; i < n; i++) {
+        const int v = buf[i] < 0 ? -buf[i] : buf[i];
+        sum += (double)v * v;
+        if (v > peak)
+            peak = v;
+        nonzero += v != 0;
+    }
+    samples += n;
+    if (samples >= (uint64_t)p->freq * (uint64_t)p->channels * 5) {
+        fprintf(stderr, "[dcrt] audio: port 0 level: peak %d, rms %.0f, %.1f%% non-zero samples\n", peak,
+                sqrt(sum / (double)samples), 100.0 * (double)nonzero / (double)samples);
+        sum = 0;
+        peak = 0;
+        samples = nonzero = 0;
+    }
+}
+
 static int hle_sceAudioOutOutput(int id, const int16_t *buf)
 {
     Port *p = get_port(id);
@@ -179,6 +211,7 @@ static int hle_sceAudioOutOutput(int id, const int16_t *buf)
         return (int)AUDIO_ERROR_INVALID_PORT;
     if (!buf)
         return 0; /* NULL waits for the previous buffer only */
+    level_stats(p, id, buf);
     if (!p->dev) {
         sleep_buffer(p);
         return 0;
