@@ -1797,7 +1797,21 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
 
     // Depth and stencil.
     bool stencil_never = false;
-    if (ctx->has_depth && !ctx->depth.disabled()) {
+    // The Vita tests depth and stencil on chip in every scene, with or
+    // without a depth/stencil surface (that only adds loading and storing
+    // the values), so test here too: scenes without one start from the
+    // cleared buffer. The intro's caption wipes draw stencil masks in such
+    // scenes; skipping the tests drew the masks as white bars and left the
+    // letters uncut. DCRT_DEPTHLESS_TESTS=0 goes back to no tests there.
+    static const bool depthless_tests = !std::getenv("DCRT_DEPTHLESS_TESTS") || env_flag("DCRT_DEPTHLESS_TESTS");
+    const bool real_depth = ctx->has_depth && !ctx->depth.disabled();
+    if (!real_depth && ctx->stencil_func != SCE_GXM_STENCIL_FUNC_ALWAYS) {
+        static int logged;
+        if (logged++ < 4)
+            GXM_LOG("stencil used in a scene without a depth/stencil surface (func %u ref %u)%s\n",
+                ctx->stencil_func >> 25, ctx->stencil_ref, depthless_tests ? "" : ", not tested");
+    }
+    if (real_depth || depthless_tests) {
         c_glEnable(GL_DEPTH_TEST);
         c_glDepthFunc(compare_func(ctx->depth_func >> 22));
         c_glDepthMask(ctx->depth_write == SCE_GXM_DEPTH_WRITE_ENABLED ? GL_TRUE : GL_FALSE);
