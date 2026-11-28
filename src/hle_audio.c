@@ -52,6 +52,7 @@ static int (*p_SDL_QueueAudio)(SDL_AudioDeviceID, const void *, Uint32);
 static Uint32 (*p_SDL_GetQueuedAudioSize)(SDL_AudioDeviceID);
 static void (*p_SDL_CloseAudioDevice)(SDL_AudioDeviceID);
 static const char *(*p_SDL_GetError)(void);
+static const char *(*p_SDL_GetCurrentAudioDriver)(void);
 
 /* 1 = SDL audio usable, 0 = timing only. */
 static int audio_ready(void)
@@ -73,7 +74,7 @@ static int audio_ready(void)
 #define SYM(n) *(void **)&p_##n = dlsym(h, #n); if (!p_##n) return state;
     SYM(SDL_InitSubSystem) SYM(SDL_OpenAudioDevice) SYM(SDL_PauseAudioDevice)
     SYM(SDL_QueueAudio) SYM(SDL_GetQueuedAudioSize) SYM(SDL_CloseAudioDevice)
-    SYM(SDL_GetError)
+    SYM(SDL_GetError) SYM(SDL_GetCurrentAudioDriver)
 #undef SYM
     if (p_SDL_InitSubSystem(SDL_INIT_AUDIO)) {
         fprintf(stderr, "[dcrt] audio: SDL audio init failed: %s\n", p_SDL_GetError());
@@ -99,13 +100,18 @@ static void open_device(Port *p, int id)
     want.freq = (int)p->freq;
     want.format = AUDIO_S16SYS;
     want.channels = (Uint8)p->channels;
-    want.samples = (Uint16)(p->len >= 256 ? p->len : 256);
+    /* A device buffer of a few game buffers: dArkOS mixes through dmix with
+     * 1024-frame periods, and 256 frames ran it dry (crackling). */
+    want.samples = 1024;
     p->dev = p_SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
     if (!p->dev) {
         fprintf(stderr, "[dcrt] audio: port %d: no device: %s\n", id, p_SDL_GetError());
         return;
     }
     p_SDL_PauseAudioDevice(p->dev, 0);
+    fprintf(stderr, "[dcrt] audio: port %d on SDL driver %s: %d Hz, %d channels, format %#x, %d samples\n", id,
+            p_SDL_GetCurrentAudioDriver() ? p_SDL_GetCurrentAudioDriver() : "?", have.freq, have.channels,
+            have.format, have.samples);
 }
 
 static void close_device(Port *p)
@@ -223,10 +229,13 @@ static int hle_sceAudioOutOutput(int id, const int16_t *buf)
     }
     uint32_t bytes = n * sizeof(int16_t);
     p_SDL_QueueAudio(p->dev, p->mix, bytes);
-    /* Block while more than two buffers wait, like the Vita's blocking
-     * output, without adding much latency. */
+    /* Block while more than two device buffers (2048 frames, about 43 ms)
+     * wait, like the Vita's blocking output. SDL pads with silence when
+     * a device buffer can't be filled, so the queue must stay above one. */
+    const uint32_t per = (2048 + p->len - 1) / p->len;
+    const uint32_t keep = bytes * (per > 2 ? per : 2);
     struct timespec ts = {0, 1000000};
-    while (p_SDL_GetQueuedAudioSize(p->dev) > 2 * bytes)
+    while (p_SDL_GetQueuedAudioSize(p->dev) > keep)
         nanosleep(&ts, NULL);
     return 0;
 }
