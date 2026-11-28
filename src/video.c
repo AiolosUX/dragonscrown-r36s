@@ -471,6 +471,12 @@ static void draw_and_swap(GLuint tex, uint32_t width, uint32_t height)
         p_glActiveTexture(GL_TEXTURE0);
         p_glBindTexture(GL_TEXTURE_2D, g_tex_ov);
         if (dirty) {
+            /* The GXM renderer may leave a row length or an unpack buffer
+             * set, which sheared the keyboard into lines. */
+            p_glBindBuffer(0x88EC /* GL_PIXEL_UNPACK_BUFFER */, 0);
+            p_glPixelStorei(0x0CF2 /* GL_UNPACK_ROW_LENGTH */, 0);
+            p_glPixelStorei(0x0CF3 /* GL_UNPACK_SKIP_ROWS */, 0);
+            p_glPixelStorei(0x0CF4 /* GL_UNPACK_SKIP_PIXELS */, 0);
             p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
             p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, VIDEO_OVERLAY_W, VIDEO_OVERLAY_H, GL_RGBA,
                               GL_UNSIGNED_BYTE, ov);
