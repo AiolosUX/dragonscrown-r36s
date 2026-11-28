@@ -180,6 +180,22 @@ static void on_fault(int sig, siginfo_t *si, void *ctx)
             }
         }
     }
+    /* DCRT_DUMP=addr:len,addr:len: hex dump of those parts of the game
+     * image (code to disassemble while debugging). */
+    {
+        const char *dp = getenv("DCRT_DUMP");
+        while (dp && *dp) {
+            char *end;
+            unsigned long a = strtoul(dp, &end, 16), len = 0x100;
+            if (end == dp)
+                break;
+            if (*end == ':')
+                len = strtoul(end + 1, &end, 16);
+            if (a >= 0x81000000ul && a + len <= 0x82000000ul && len <= 0x1000)
+                dump_mem("code", a & ~15ul, len);
+            dp = *end ? end + 1 : end;
+        }
+    }
     if (g_crash_dump) {
         dump_reg_targets(mc);
         if (mc->arm_sp)
