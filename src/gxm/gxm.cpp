@@ -193,7 +193,7 @@ struct FragmentProgram {
     UniformLayout uniforms;
     gxp::TextureInfo textures_used;
     std::unordered_map<uint64_t, GLuint> shaders; // by colour/texture formats
-    bool fetch_blend = false; // blends in the shader; emulated with GL blending
+    int fetch_blend = 0; // blends in the shader, done by GL: 1 two-pass, 2 alpha, 3 additive
 };
 
 // ---- context ---------------------------------------------------------------
@@ -844,8 +844,51 @@ std::string ext_fetch_to_arm(std::string src, uint32_t guid) {
 // 128/255 (not 1, so additive blends don't clamp), which gives A and B; it outputs A with alpha 1 - B, and GL blends with
 // ONE, ONE_MINUS_SRC_ALPHA. Destination alpha comes out slightly different.
 // A blend whose factor differs per channel (multiply) is not exact.
-std::string ext_fetch_to_blend(std::string src, uint32_t guid, bool &rewritten) {
-    rewritten = false;
+// The game's two common blends, recognised in the translated code: the
+// source colour is pa[0] (packed), a its alpha, and the code after the first
+// read of the surface colour (outs[0] at entry) is
+//   rgb = (1 - a) * dst + a * src   or   rgb = dst + a * src,
+//   alpha = (1 - a) * dst.a + a * a.
+// Those are exactly GL's SRC_ALPHA, ONE_MINUS_SRC_ALPHA (or ONE) blending
+// with SRC_ALPHA, ONE_MINUS_SRC_ALPHA for alpha, so the shader just outputs
+// the source and runs once. Returns 2 (alpha), 3 (additive) or 0.
+int simple_blend(std::string &src) {
+    const size_t pp = src.find("void primary_program()");
+    if (pp == std::string::npos)
+        return 0;
+    const size_t body_end = src.find("\n}\n", pp);
+    const size_t dst_read = src.find("unpack4xU8(outs[0].x)", pp);
+    if (body_end == std::string::npos || dst_read == std::string::npos || dst_read > body_end)
+        return 0;
+    const size_t rest_at = src.rfind('\n', dst_read) + 1;
+    const std::string rest = src.substr(rest_at, body_end + 1 - rest_at);
+    for (const char *bad : { "texture", "pa[1]", "r[", "sa[", "internals", "discard", "idx[", "if (" })
+        if (rest.find(bad) != std::string::npos)
+            return 0;
+    std::smatch m;
+    static const std::regex alpha_def(R"(float (_\d+) = float\(unpack4xU8\(pa\[0\]\.x\)\.w\) / 255\.0;)");
+    if (!std::regex_search(rest, m, alpha_def))
+        return 0;
+    const std::string a = m[1].str();
+    const bool src_term = rest.find("+ (vec3(" + a + ") * (vec3(uvec3(") != std::string::npos;
+    const bool alpha_ok = rest.find("((1.0 - " + a + ") * (float(unpack4xU8(outs[0].x).w) / 255.0)) + (" + a + " * " + a
+        + ")") != std::string::npos;
+    int mode = 0;
+    if (src_term && alpha_ok && rest.find("((vec3(1.0) - vec3(" + a + ")) * (vec3(uvec3(") != std::string::npos)
+        mode = 2;
+    else if (src_term && alpha_ok && rest.find("vec3(1.0) - vec3(0.0)") != std::string::npos)
+        mode = 3;
+    if (!mode)
+        return 0;
+    // Only the blend itself: 11 statements for alpha, 12 for additive.
+    if (std::count(rest.begin(), rest.end(), ';') > 12)
+        return 0;
+    src.replace(rest_at, body_end + 1 - rest_at, "    outs[0].x = pa[0].x;\n");
+    return mode;
+}
+
+std::string ext_fetch_to_blend(std::string src, uint32_t guid, int &rewritten) {
+    rewritten = 0;
     if (src.find("GL_EXT_shader_framebuffer_fetch") == std::string::npos)
         return src;
     std::smatch m;
@@ -857,6 +900,20 @@ std::string ext_fetch_to_blend(std::string src, uint32_t guid, bool &rewritten) 
         + m.suffix().str();
     src = std::regex_replace(src, std::regex(R"(#extension GL_EXT_shader_framebuffer_fetch\w* : \w+\n?)"), "");
     src = std::regex_replace(src, std::regex(R"(gl_LastFragData\[0\])"), "dc_dst");
+    static const bool no_simple = std::getenv("DCRT_FB_SIMPLE") && !env_flag("DCRT_FB_SIMPLE");
+    if (const int simple = no_simple ? 0 : simple_blend(src)) {
+        const size_t at = src.find("void main()");
+        const size_t brace = at == std::string::npos ? at : src.find('{', at);
+        if (brace != std::string::npos) {
+            src.insert(brace + 1, "\n    " + name + " = vec4(0.0);");
+            rewritten = simple;
+            static int logged_simple;
+            if (logged_simple++ < 8)
+                GXM_LOG("frag_%08x: in-shader %s blend turned into GL blending\n", guid,
+                    simple == 2 ? "alpha" : "additive");
+            return src;
+        }
+    }
     const size_t main_at = src.find("void main()");
     const size_t brace = main_at == std::string::npos ? main_at : src.find('{', main_at);
     if (brace == std::string::npos)
@@ -869,7 +926,7 @@ std::string ext_fetch_to_blend(std::string src, uint32_t guid, bool &rewritten) 
     if (single) {
         src += "\nvoid main()\n{\n    dc_dst = vec4(0.0);\n    dc_main();\n"
                "    " + name + " = vec4(" + name + ".rgb, sqrt(" + name + ".a));\n}\n";
-        rewritten = true;
+        rewritten = 1;
         return src;
     }
     src += "\nvoid main()\n{\n"
@@ -877,7 +934,7 @@ std::string ext_fetch_to_blend(std::string src, uint32_t guid, bool &rewritten) 
            "    dc_dst = vec4(128.0 / 255.0);\n    dc_main();\n"
            "    vec3 dc_b = clamp((" + name + ".rgb - dc_a.rgb) * (255.0 / 128.0), 0.0, 1.0);\n"
            "    " + name + " = vec4(dc_a.rgb, 1.0 - (dc_b.r + dc_b.g + dc_b.b) / 3.0);\n}\n";
-    rewritten = true;
+    rewritten = 1;
     static int logged;
     if (logged++ < 8)
         GXM_LOG("frag_%08x: in-shader blend turned into GL blending\n", guid);
@@ -920,9 +977,10 @@ GLuint fragment_shader(FragmentProgram &fp, const Context &ctx) {
     if (!src.empty() && g_fb_fetch_arm)
         src = ext_fetch_to_arm(src, fp.program->binary_guid);
     if (!src.empty() && g_fb_blend) {
-        bool rewritten;
+        int rewritten;
         src = ext_fetch_to_blend(src, fp.program->binary_guid, rewritten);
-        fp.fetch_blend |= rewritten;
+        if (rewritten)
+            fp.fetch_blend = rewritten;
     }
     if (!src.empty()) {
         if (fs_lod)
@@ -1769,7 +1827,12 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     if (fp.fetch_blend) {
         c_glEnable(GL_BLEND);
         c_glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
-        c_glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        if (fp.fetch_blend == 2)
+            c_glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        else if (fp.fetch_blend == 3)
+            c_glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        else
+            c_glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     }
 
     if (stencil_never)
