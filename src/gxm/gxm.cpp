@@ -3353,7 +3353,6 @@ static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, co
                 g_prof[PROF_TEX_UPLOAD] * f, g_prof[PROF_SHADER] * f, g_prof[PROF_GL_DRAW] * f,
                 g_prof[PROF_PROGRAM] * f, g_prof[PROF_UNIFORMS] * f, g_prof[PROF_STATE] * f, g_prof[PROF_ATTRIBS] * f,
                 g_prof[PROF_BATCH] * f, g_prof[PROF_END_SCENE] * f, g_prof[PROF_PRESENT] * f, frame_ms - gl);
-        }
             GXM_LOG("frame %u draw detail: batch flush pack %.1f, buffer upload %.1f, setup %.1f, glDrawElements %.1f;"
                     " single draws uniforms %.1f, glDrawElements %.1f; batch keys %.1f ms/frame\n",
                 g_frame, g_prof[PROF_F_PACK] * f, g_prof[PROF_F_UPLOAD] * f, g_prof[PROF_F_SETUP] * f,
