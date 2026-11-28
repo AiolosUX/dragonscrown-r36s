@@ -51,6 +51,10 @@
     X(PFNGLLINKPROGRAMPROC, glLinkProgram)                                 \
     X(PFNGLGETPROGRAMIVPROC, glGetProgramiv)                               \
     X(PFNGLGETPROGRAMINFOLOGPROC, glGetProgramInfoLog)                     \
+    X(PFNGLGETPROGRAMBINARYPROC, glGetProgramBinary)                       \
+    X(PFNGLPROGRAMBINARYPROC, glProgramBinary)                             \
+    X(PFNGLPROGRAMPARAMETERIPROC, glProgramParameteri)                     \
+    X(PFNGLDELETEPROGRAMPROC, glDeleteProgram)                             \
     X(PFNGLUSEPROGRAMPROC, glUseProgram)                                   \
     X(PFNGLVERTEXATTRIBPOINTERPROC, glVertexAttribPointer)                 \
     X(PFNGLVERTEXATTRIBIPOINTERPROC, glVertexAttribIPointer)               \
