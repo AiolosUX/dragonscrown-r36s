@@ -6,6 +6,8 @@
  * ignored for now.
  */
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "hle.h"
@@ -131,6 +133,67 @@ static int hle_sceNetCheckDialogGetResult(int32_t *result)
     return 0;
 }
 
+/* Text input dialog. There is no on-screen keyboard here, so the dialog
+ * finishes on the next status poll as if the player pressed Enter. The
+ * answer is the dialog's preset text, else DCRT_IME_TEXT, else a short
+ * default, so prompts that need some text (the resurrection message) go on.
+ * SceImeDialogParam: maxTextLength at +44, initialText at +48 and
+ * inputTextBuffer at +52 (UTF-16). */
+#define IME_BUTTON_ENTER 2
+#define DIALOG_STATUS_RUNNING 1
+
+static int g_ime_state; /* 0 none, 1 running, 2 finished */
+
+static int hle_sceImeDialogInit(const uint8_t *param)
+{
+    if (!param)
+        return 0x80020003; /* invalid argument */
+    uint32_t max = *(const uint32_t *)(param + 44);
+    const uint16_t *init =
+        (const uint16_t *)(uintptr_t)*(const uint32_t *)(param + 48);
+    uint16_t *out = (uint16_t *)(uintptr_t)*(const uint32_t *)(param + 52);
+    if (out && max) {
+        uint32_t n = 0;
+        if (init)
+            for (; n < max && init[n]; n++)
+                out[n] = init[n];
+        if (!n) {
+            const char *s = getenv("DCRT_IME_TEXT");
+            if (!s || !*s)
+                s = "Good luck!";
+            for (; n < max && s[n]; n++)
+                out[n] = (uint8_t)s[n];
+        }
+        out[n < max ? n : max] = 0;
+    }
+    fprintf(stderr, "[dcrt] ime: text dialog opened (answers at once, max %u chars)\n", max);
+    g_ime_state = DIALOG_STATUS_RUNNING;
+    return 0;
+}
+
+static int hle_sceImeDialogGetStatus(void)
+{
+    if (g_ime_state == DIALOG_STATUS_RUNNING)
+        g_ime_state = DIALOG_STATUS_FINISHED;
+    return g_ime_state;
+}
+
+/* SceImeDialogResult {int result; int button; char reserved[28];} */
+static int hle_sceImeDialogGetResult(int32_t *result)
+{
+    if (!result)
+        return 0x80020003;
+    memset(result, 0, 36);
+    result[1] = IME_BUTTON_ENTER;
+    return 0;
+}
+
+static int hle_sceImeDialogTerm(void)
+{
+    g_ime_state = 0;
+    return 0;
+}
+
 /* ---- system settings ---------------------------------------------------- */
 
 #define PARAM_ID_LANG 1
@@ -206,6 +269,11 @@ const HleNamed hle_net_table[] = {
     HLE_AS("SceCommonDialog", "sceNetCheckDialogGetStatus", hle_dialog_finished),
     HLE("SceCommonDialog", sceNetCheckDialogGetResult),
     HLE_AS("SceCommonDialog", "sceNetCheckDialogTerm", hle_ok),
+    HLE("SceCommonDialog", sceImeDialogInit),
+    HLE("SceCommonDialog", sceImeDialogGetStatus),
+    HLE("SceCommonDialog", sceImeDialogGetResult),
+    HLE("SceCommonDialog", sceImeDialogTerm),
+    HLE_AS("SceCommonDialog", "sceImeDialogAbort", hle_sceImeDialogTerm),
     HLE_AS("SceAppUtil", "sceAppUtilInit", hle_ok),
     HLE_AS("SceAppUtil", "sceAppUtilShutdown", hle_ok),
     HLE("SceAppUtil", sceAppUtilSystemParamGetInt),
