@@ -44,6 +44,20 @@ typedef struct {
 } VideoPad;
 void video_read_pad(VideoPad *pad);
 
+/* Overlays drawn by dcrt itself (the on-screen keyboard). The input hook
+ * sees each controller reading first and returns nonzero to keep it from
+ * the game. The overlay hook returns a VIDEO_OVERLAY_W x VIDEO_OVERLAY_H
+ * RGBA picture to lay over the frame, or NULL, and sets *dirty when the
+ * picture changed. Both run with video's lock held. */
+#define VIDEO_OVERLAY_W 960
+#define VIDEO_OVERLAY_H 544
+typedef int (*VideoInputHook)(uint32_t buttons, uint8_t lx, uint8_t ly);
+typedef const uint8_t *(*VideoOverlayHook)(int *dirty);
+void video_set_hooks(VideoInputHook input, VideoOverlayHook overlay);
+/* Shows the last picture again (with overlays) if nothing was presented for
+ * ms milliseconds; otherwise only reads the controller. */
+void video_refresh_if_idle(unsigned ms);
+
 #ifdef __cplusplus
 }
 #endif
