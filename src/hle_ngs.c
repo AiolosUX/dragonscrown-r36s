@@ -12,7 +12,8 @@
  *   - the master buss, whose output module state is the mixed 16-bit PCM
  *     the game reads with sceNgsVoiceGetStateData and plays itself.
  * Effects (reverb, delay, distortion, EQ, envelope, filters, ...) pass the
- * sound through unchanged. ATRAC9 voices are silent for now.
+ * sound through unchanged. ATRAC9 voices are decoded with LibAtrac9
+ * (MIT, Alex Barney), a superframe at a time.
  *
  * All objects live in our memory; handles are their addresses. One
  * recursive lock covers every call. Update runs the game's callbacks on
@@ -31,6 +32,7 @@
 
 #include "hevag_table.h"
 #include "hle.h"
+#include "../third_party/libatrac9/libatrac9.h"
 
 #define NGS_OK 0
 #define NGS_ERROR 0x804A0001
@@ -109,7 +111,30 @@ typedef struct {
     int8_t pad[2];
 } PlayerParams;
 
-/* SceNgsPlayerStates */
+/* SceNgsAT9Params, 96 bytes. */
+typedef struct {
+    uint32_t buffer;
+    int32_t bytes;
+    int16_t loop_count;
+    int16_t next;
+    int16_t discard_start;
+    int16_t discard_end;
+} At9Buffer;
+
+typedef struct {
+    uint32_t id, size;
+    At9Buffer buf[4];
+    float frequency;
+    float scalar;
+    int32_t lead_in;
+    int32_t limit;
+    int8_t channels;
+    int8_t channel_map[2];
+    int8_t reserved;
+    uint32_t config;
+} At9Params;
+
+/* SceNgsPlayerStates (and SceNgsAT9States, the same) */
 typedef struct {
     int32_t pos;
     int32_t buffer;
@@ -135,6 +160,15 @@ typedef struct {
     int16_t adpcm_out[28 * 2];
     int adpcm_have, adpcm_used;
     int32_t hist[2][4];
+    /* ATRAC9 internals: decoder, one decoded superframe, and the bytes of
+     * a superframe that spans two buffers */
+    void *at9;
+    uint32_t at9_config;
+    Atrac9CodecInfo at9_info;
+    int16_t *at9_pcm;
+    int at9_have, at9_used, at9_ch;
+    uint8_t *at9_stage;
+    int at9_staged;
 } Module;
 
 enum { V_AVAILABLE, V_ACTIVE, V_FINALIZING };
@@ -175,6 +209,7 @@ struct System {
 };
 
 _Static_assert(sizeof(PlayerParams) == 84, "SceNgsPlayerParams layout");
+_Static_assert(sizeof(At9Params) == 96, "SceNgsAT9Params layout");
 
 static VoiceDef g_defs[BUSS_MAX];
 /* Bumped when a rack goes away; an update that sees it change after a
@@ -330,6 +365,12 @@ static void free_rack(Rack *r)
             for (int k = 0; k < r->patches_per_output; k++)
                 free(v->patches[o][k]);
             free(v->patches[o]);
+        }
+        for (int m = 0; m < r->nmods; m++) {
+            if (v->mod[m].at9)
+                Atrac9ReleaseHandle(v->mod[m].at9);
+            free(v->mod[m].at9_pcm);
+            free(v->mod[m].at9_stage);
         }
         free(v->input);
         free(v->product);
@@ -551,8 +592,10 @@ static void player_reset(Voice *v, Module *m)
 {
     const PlayerParams *p = params_of(m);
     memset(&m->pstate, 0, sizeof(m->pstate));
-    m->pstate.buffer = p->start_buffer;
-    m->pstate.pos = p->start_bytes;
+    m->pstate.buffer = m->id == M_ATRAC9 ? 0 : p->start_buffer;
+    m->pstate.pos = m->id == M_ATRAC9 ? 0 : p->start_bytes;
+    m->at9_have = m->at9_used = 0;
+    m->at9_staged = 0;
     m->loops_done = 0;
     m->primed = 0;
     m->frac = 0;
@@ -574,7 +617,7 @@ static int hle_sceNgsVoicePlay(uint32_t voice)
         v->state = V_ACTIVE;
         v->keyed_off = 0;
         for (int i = 0; i < v->rack->nmods; i++)
-            if (v->mod[i].id == M_PLAYER)
+            if (v->mod[i].id == M_PLAYER || v->mod[i].id == M_ATRAC9)
                 player_reset(v, &v->mod[i]);
         if (g_log)
             fprintf(stderr, "[dcrt] ngs: play %s voice %p\n", def_name(v->rack->def->type), (void *)v);
@@ -739,7 +782,7 @@ static int hle_sceNgsVoiceGetStateData(uint32_t voice, uint32_t module, void *me
     }
     if (mem) {
         memset(mem, 0, size);
-        if (m->id == M_PLAYER) {
+        if (m->id == M_PLAYER || m->id == M_ATRAC9) {
             memcpy(mem, &m->pstate, size < sizeof(m->pstate) ? size : sizeof(m->pstate));
         } else if (m->id == M_OUTPUT && v->master_out) {
             const uint32_t n = (uint32_t)v->rack->sys->granularity * 2 * sizeof(int16_t);
@@ -1023,18 +1066,165 @@ static int player_fetch(Voice *v, Module *m, float out[2])
     return 0;
 }
 
-/* Fills v->product; 1 when the voice has finished. */
+
+enum { AT9_END_OF_DATA = 0, AT9_SWAPPED_BUFFER = 1, AT9_DECODE_ERROR = 3, AT9_LOOPED_BUFFER = 4 };
+
+static int at9_valid(const At9Params *p, int i)
+{
+    return i >= 0 && i < 4 && p->buf[i].buffer && p->buf[i].bytes > 0;
+}
+
+/* Makes sure the decoder matches the voice's configuration. */
+static int at9_setup(Module *m, uint32_t config)
+{
+    if (m->at9 && m->at9_config == config)
+        return 1;
+    if (!m->at9)
+        m->at9 = Atrac9GetHandle();
+    if (!m->at9)
+        return 0;
+    unsigned char cfg[4];
+    memcpy(cfg, &config, 4);
+    if (Atrac9InitDecoder(m->at9, cfg) != 0 || Atrac9GetCodecInfo(m->at9, &m->at9_info) != 0) {
+        static int logged;
+        if (logged++ < 4)
+            fprintf(stderr, "[dcrt] ngs: atrac9 config %08x not usable\n", config);
+        m->at9_config = ~config;
+        return 0;
+    }
+    m->at9_config = config;
+    m->at9_ch = m->at9_info.channels;
+    free(m->at9_pcm);
+    m->at9_pcm = malloc((size_t)m->at9_info.framesInSuperframe * (size_t)m->at9_info.frameSamples *
+                        (size_t)m->at9_ch * sizeof(int16_t));
+    free(m->at9_stage);
+    m->at9_stage = malloc((size_t)m->at9_info.superframeSize);
+    m->at9_have = m->at9_used = m->at9_staged = 0;
+    static int logged;
+    if (logged++ < 4)
+        fprintf(stderr, "[dcrt] ngs: atrac9 %d channels, %d Hz, superframe %d bytes, %d frames of %d samples\n",
+                m->at9_ch, m->at9_info.samplingRate, m->at9_info.superframeSize, m->at9_info.framesInSuperframe,
+                m->at9_info.frameSamples);
+    return m->at9_pcm && m->at9_stage;
+}
+
+/* Decodes one superframe from src into at9_pcm. */
+static int at9_decode(Voice *v, Module *m, const uint8_t *src, int skip_start, int skip_end)
+{
+    const int fs = m->at9_info.frameSamples, ch = m->at9_ch;
+    int16_t *out = m->at9_pcm;
+    for (int f = 0; f < m->at9_info.framesInSuperframe; f++) {
+        int used = 0;
+        if (Atrac9Decode(m->at9, src, out + (size_t)f * fs * ch, &used) != 0 || used <= 0) {
+            static int logged;
+            if (logged++ < 8)
+                fprintf(stderr, "[dcrt] ngs: atrac9 decode error in voice %p\n", (void *)v);
+            memset(out, 0, (size_t)m->at9_info.framesInSuperframe * fs * ch * sizeof(int16_t));
+            break;
+        }
+        src += used;
+    }
+    const int total = m->at9_info.framesInSuperframe * fs;
+    m->at9_used = skip_start < total ? skip_start : total;
+    m->at9_have = total - (skip_end < total ? skip_end : total);
+    if (m->at9_have < m->at9_used)
+        m->at9_have = m->at9_used;
+    return 1;
+}
+
+/* Next source frame of an ATRAC9 voice. 0 when it has run out. */
+static int at9_fetch(Voice *v, Module *m, float out[2])
+{
+    for (int guard = 0; guard < 16; guard++) {
+        if (m->at9_used < m->at9_have) {
+            const int16_t *s = &m->at9_pcm[(size_t)m->at9_used++ * m->at9_ch];
+            out[0] = s[0] / 32768.f;
+            out[1] = s[m->at9_ch - 1] / 32768.f;
+            return 1;
+        }
+        const At9Params *p = params_of(m);
+        PlayerState *st = &m->pstate;
+        if (!at9_valid(p, st->buffer))
+            return 0;
+        if (!at9_setup(m, p->config))
+            return 0;
+        const At9Buffer *b = &p->buf[st->buffer];
+        const int sf = m->at9_info.superframeSize;
+        if (st->pos >= b->bytes) {
+            const int prev = st->buffer;
+            st->pos = 0;
+            m->loops_done++;
+            if (b->loop_count != -1 && m->loops_done > b->loop_count) {
+                st->buffer = b->next;
+                m->loops_done = 0;
+                if (!at9_valid(p, st->buffer)) {
+                    invoke(v, m->callback, m->user_data, M_ATRAC9, AT9_END_OF_DATA, 0, 0);
+                    return 0;
+                }
+                invoke(v, m->callback, m->user_data, M_ATRAC9, AT9_SWAPPED_BUFFER, (uint32_t)prev,
+                       p->buf[st->buffer].buffer);
+            } else {
+                invoke(v, m->callback, m->user_data, M_ATRAC9, AT9_LOOPED_BUFFER, (uint32_t)m->loops_done,
+                       b->buffer);
+            }
+            continue;
+        }
+        const uint8_t *src = (const uint8_t *)(uintptr_t)b->buffer + st->pos;
+        const int left = b->bytes - st->pos;
+        /* Some games hand over whole files: skip the RIFF header. */
+        if (st->pos == 0 && !m->at9_staged && left >= 12 && !memcmp(src, "RIFF", 4) && !memcmp(src + 8, "WAVE", 4)) {
+            int off = 12;
+            while (off + 8 <= left && memcmp(src + off, "data", 4)) {
+                int32_t len;
+                memcpy(&len, src + off + 4, 4);
+                off += 8 + len;
+            }
+            st->pos = off + 8;
+            continue;
+        }
+        if (m->at9_staged || left < sf) {
+            /* A superframe that spans two buffers. */
+            const int n = left < sf - m->at9_staged ? left : sf - m->at9_staged;
+            memcpy(m->at9_stage + m->at9_staged, src, (size_t)n);
+            m->at9_staged += n;
+            st->pos += n;
+            if (m->at9_staged < sf)
+                continue;
+            m->at9_staged = 0;
+            at9_decode(v, m, m->at9_stage, 0, 0);
+        } else {
+            const int per = m->at9_info.framesInSuperframe * m->at9_info.frameSamples;
+            const int index = st->pos / sf * per;
+            const int after = (left / sf - 1) * per;
+            const int skip_start = b->discard_start > index ? b->discard_start - index : 0;
+            const int skip_end = b->discard_end > after ? b->discard_end - after : 0;
+            at9_decode(v, m, src, skip_start, skip_end);
+            st->pos += sf;
+        }
+        st->bytes_since_key_on += sf;
+        st->bytes_total += sf;
+    }
+    return 0;
+}
+
+/* Fills v->product from a player or ATRAC9 module; 1 when the voice has
+ * finished. */
 static int player_process(Voice *v, Module *m)
 {
     const int gran = v->rack->sys->granularity;
+    const int at9 = m->id == M_ATRAC9;
     const PlayerParams *p = params_of(m);
-    double step = (p->frequency >= 1.f ? p->frequency : (float)v->rack->sys->rate) / v->rack->sys->rate;
-    if (p->scalar > 0.f)
-        step *= p->scalar;
+    const At9Params *a = params_of(m);
+    const float freq = at9 ? a->frequency : p->frequency;
+    const float scalar = at9 ? a->scalar : p->scalar;
+    int (*fetch)(Voice *, Module *, float[2]) = at9 ? at9_fetch : player_fetch;
+    double step = (freq >= 1.f ? freq : (float)v->rack->sys->rate) / v->rack->sys->rate;
+    if (scalar > 0.f)
+        step *= scalar;
     float *o = v->product;
     int ended = 0;
     if (!m->primed) {
-        if (!player_fetch(v, m, m->cur))
+        if (!fetch(v, m, m->cur))
             ended = 1;
         m->prev[0] = m->cur[0];
         m->prev[1] = m->cur[1];
@@ -1050,7 +1240,7 @@ static int player_process(Voice *v, Module *m)
             m->frac -= 1.0;
             m->prev[0] = m->cur[0];
             m->prev[1] = m->cur[1];
-            if (!player_fetch(v, m, m->cur)) {
+            if (!fetch(v, m, m->cur)) {
                 ended = 1;
                 k++;
                 break;
@@ -1059,7 +1249,7 @@ static int player_process(Voice *v, Module *m)
     }
     for (; k < gran; k++)
         o[2 * k] = o[2 * k + 1] = 0.f;
-    const int ch = p->channels == 1 ? 1 : 2;
+    const int ch = (at9 ? a->channels : p->channels) == 1 ? 1 : 2;
     m->pstate.samples_since_key_on += gran * ch;
     m->pstate.samples_total += gran * ch;
     return ended;
@@ -1150,15 +1340,11 @@ static int hle_sceNgsSystemUpdate(uint32_t sys)
                 Module *md = &v->mod[m];
                 switch (md->id) {
                 case M_PLAYER:
+                case M_ATRAC9:
                     if (player_process(v, md)) {
                         finished = 1;
-                        finished_module = M_PLAYER;
+                        finished_module = md->id;
                     }
-                    v->has_product = 1;
-                    break;
-                case M_ATRAC9:
-                    /* not decoded yet: silence, but keep the voice playing */
-                    memset(v->product, 0, (size_t)gran * 2 * sizeof(float));
                     v->has_product = 1;
                     break;
                 case M_INMIX:
