@@ -24,7 +24,7 @@ target_link_libraries(vita-inspect PRIVATE vitaelf)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|armv7.*|armhf)$")
   add_executable(dcrt src/main.c src/loader.c src/hle.c src/hle_kernel.c
                       src/hle_libc.c src/hle_io.c src/hle_misc.c
-                     src/hle_ngs.c src/hle_ult.c src/hle_net.c src/video.c
+                     src/hle_ngs.c src/hle_ult.c src/hle_audio.c src/hle_net.c src/video.c
                      src/thunk.S)
   target_compile_options(dcrt PRIVATE -marm)
   find_package(Threads REQUIRED)
