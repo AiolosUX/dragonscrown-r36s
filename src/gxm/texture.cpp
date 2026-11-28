@@ -6,6 +6,9 @@
 // 16-bit normalized, BGRA or RGTC/BPTC formats in core.
 #include "texture.h"
 
+#include <algorithm>
+#include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -168,6 +171,52 @@ static void unorm16_to_half(std::vector<uint8_t> &dst, const void *src, size_t c
         std::memcpy(&v, static_cast<const uint8_t *>(src) + i * 2, 2);
         float f = is_signed ? std::max(static_cast<int16_t>(v) / 32767.0f, -1.0f) : v / 65535.0f;
         out[i] = half_from_float(f);
+    }
+}
+
+// Vita3K's swizzled_texture_to_linear_texture decodes a Morton index per
+// texel and copies it with a variable-size memcpy, which made new character
+// art take tens of milliseconds to upload on the O30S. Same layout, with
+// per-column and per-row index tables and fixed-size copies.
+template <typename T>
+static void unswizzle_rows(T *dst, const T *src, uint32_t width, uint32_t height, const std::vector<uint32_t> &tx,
+    const std::vector<uint32_t> &ty) {
+    for (uint32_t y = 0; y < height; y++) {
+        const T *s = src + ty[y];
+        T *d = dst + static_cast<size_t>(y) * width;
+        for (uint32_t x = 0; x < width; x++)
+            d[x] = s[tx[x]];
+    }
+}
+
+static void unswizzle_fast(uint8_t *dest, const uint8_t *src, uint32_t width, uint32_t height, uint32_t bpp) {
+    if (bpp % 8 != 0 || !width || !height)
+        return;
+    const uint32_t bytes = bpp / 8;
+    const uint32_t min = std::min(width, height);
+    const uint32_t k = std::bit_width(min) - 1;
+    auto spread = [](uint32_t v) {
+        v &= 0xFFFF;
+        v = (v | (v << 8)) & 0x00FF00FF;
+        v = (v | (v << 4)) & 0x0F0F0F0F;
+        v = (v | (v << 2)) & 0x33333333;
+        v = (v | (v << 1)) & 0x55555555;
+        return v;
+    };
+    std::vector<uint32_t> tx(width), ty(height);
+    for (uint32_t x = 0; x < width; x++)
+        tx[x] = (spread(x & (min - 1)) << 1) | (width > height ? (x >> k) << (2 * k) : 0);
+    for (uint32_t y = 0; y < height; y++)
+        ty[y] = spread(y & (min - 1)) | (height > width ? (y >> k) << (2 * k) : 0);
+    switch (bytes) {
+    case 1: unswizzle_rows(dest, src, width, height, tx, ty); break;
+    case 2: unswizzle_rows(reinterpret_cast<uint16_t *>(dest), reinterpret_cast<const uint16_t *>(src), width, height, tx, ty); break;
+    case 4: unswizzle_rows(reinterpret_cast<uint32_t *>(dest), reinterpret_cast<const uint32_t *>(src), width, height, tx, ty); break;
+    case 8: unswizzle_rows(reinterpret_cast<uint64_t *>(dest), reinterpret_cast<const uint64_t *>(src), width, height, tx, ty); break;
+    default:
+        swizzled_texture_to_linear_texture(dest, src, static_cast<uint16_t>(width), static_cast<uint16_t>(height),
+            static_cast<uint8_t>(bpp));
+        break;
     }
 }
 
@@ -335,8 +384,7 @@ bool upload_texture(const SceGxmTexture &gxm_texture) {
             if (is_swizzled && gxm::is_bcn_format(base_format))
                 resolve_z_order_compressed_texture(base_format, lineared.data(), pixels, pixels_per_stride, memory_height);
             else if (is_swizzled)
-                swizzled_texture_to_linear_texture(lineared.data(), static_cast<const uint8_t *>(pixels),
-                    static_cast<uint16_t>(pixels_per_stride), static_cast<uint16_t>(memory_height), static_cast<uint8_t>(bpp));
+                unswizzle_fast(lineared.data(), static_cast<const uint8_t *>(pixels), pixels_per_stride, memory_height, bpp);
             else
                 tiled_texture_to_linear_texture(lineared.data(), static_cast<const uint8_t *>(pixels),
                     static_cast<uint16_t>(pixels_per_stride), static_cast<uint16_t>(memory_height), static_cast<uint8_t>(bpp));
