@@ -784,7 +784,15 @@ void bind_texture(GLuint unit, const SceGxmTexture &t, const Surface *current_ta
             ProfTimer pt(PROF_TEX_UPLOAD);
             e.hash = h;
             while (glGetError() != GL_NO_ERROR) {}
+            const auto t0 = std::chrono::steady_clock::now();
             e.ok = dcgxm::upload_texture(t);
+            // Uploads slow enough to show as a hitch (DCRT_TRACE_GXM=1).
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            static int slow_logged;
+            if (g_trace && ms >= 4.0 && slow_logged++ < 200)
+                GXM_LOG("slow texture upload %.1f ms: %ux%u base format %#x type %#x mips %u (frame %u)\n", ms,
+                    gxm::get_width(t), gxm::get_height(t), static_cast<unsigned>(gxm::get_base_format(format)),
+                    static_cast<unsigned>(t.texture_type()), t.true_mip_count(), g_frame);
             if (g_trace) {
                 const GLenum err = glGetError();
                 GLint maxl = -1;
