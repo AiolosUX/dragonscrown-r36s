@@ -388,6 +388,13 @@ static int hle_scePvfGetCharGlyphImage(uint32_t font, uint16_t code, const Image
     }
     const FT_Bitmap *bm = &f->face->glyph->bitmap;
     uint8_t *dst = (uint8_t *)(uintptr_t)ib->buffer;
+    {
+        /* The first few glyph requests, to check the layout on devices. */
+        static int logged;
+        if (logged++ < 12)
+            fprintf(stderr, "[dcrt] pvf: glyph %#x format %u at %d,%d (64ths) into %ux%u, %u bytes a line; bitmap %ux%u\n",
+                    code, ib->format, ib->x64, ib->y64, ib->width, ib->height, ib->bytes_per_line, bm->width, bm->rows);
+    }
     const int x0 = ib->x64 >> 6, y0 = ib->y64 >> 6;
     for (unsigned y = 0; y < bm->rows; y++) {
         const int dy = y0 + (int)y;
@@ -399,19 +406,39 @@ static int hle_scePvfGetCharGlyphImage(uint32_t font, uint16_t code, const Image
             if (dx < 0 || dx >= ib->width)
                 continue;
             const uint8_t v = src[x];
-            if (ib->format == 2) {
-                uint8_t *p = dst + (size_t)dy * ib->bytes_per_line + (size_t)dx;
-                if (v > *p)
-                    *p = v;
-            } else {
-                uint8_t *p = dst + (size_t)dy * ib->bytes_per_line + (size_t)dx / 2;
+            uint8_t *row = dst + (size_t)dy * ib->bytes_per_line;
+            switch (ib->format) {
+            case 0: /* DIRECT4_L: left pixel in the low nibble */
+            case 1: { /* DIRECT4_R: left pixel in the high nibble */
+                uint8_t *p = row + (size_t)dx / 2;
                 const uint8_t n = v >> 4;
-                if (dx & 1) {
+                const int high = (dx & 1) != (int)ib->format;
+                if (high) {
                     if (n > (*p >> 4))
                         *p = (uint8_t)((*p & 0x0F) | (n << 4));
                 } else if (n > (*p & 0x0F)) {
                     *p = (uint8_t)((*p & 0xF0) | n);
                 }
+                break;
+            }
+            case 2: { /* DIRECT8 */
+                uint8_t *p = row + (size_t)dx;
+                if (v > *p)
+                    *p = v;
+                break;
+            }
+            case 3: { /* DIRECT24: grey in each channel */
+                uint8_t *p = row + (size_t)dx * 3;
+                if (v > p[0])
+                    p[0] = p[1] = p[2] = v;
+                break;
+            }
+            default: { /* DIRECT32: grey with the coverage as alpha */
+                uint8_t *p = row + (size_t)dx * 4;
+                if (v > p[3])
+                    p[0] = p[1] = p[2] = p[3] = v;
+                break;
+            }
             }
         }
     }
