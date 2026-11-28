@@ -1,2 +1,2 @@
-Handheld test build of the dcrt runtime (no game data). Built from main 5cccd42.
-sha256 843a86c6585d7b008675fb830e65f5d3038388a973087b890bc833327bfbc395
+Handheld test build of the dcrt runtime (no game data). Built from main be8922a.
+sha256 c9ca8f763ae57a3f8a65903fabbed2a56548a38360c5d1f933d352c116bacfb6
