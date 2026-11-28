@@ -11,6 +11,8 @@
 #include <string.h>
 
 #include "hle.h"
+#include "osk.h"
+#include "video.h"
 
 static int hle_ok(void) { return 0; }
 
@@ -133,48 +135,74 @@ static int hle_sceNetCheckDialogGetResult(int32_t *result)
     return 0;
 }
 
-/* Text input dialog. There is no on-screen keyboard here, so the dialog
- * finishes on the next status poll as if the player pressed Enter. The
- * answer is the dialog's preset text, else DCRT_IME_TEXT, else a short
- * default, so prompts that need some text (the resurrection message) go on.
- * SceImeDialogParam: maxTextLength at +44, initialText at +48 and
- * inputTextBuffer at +52 (UTF-16). */
+/* Text input dialog. dcrt draws its own on-screen keyboard over the game
+ * (osk.c) in place of the Vita's. Without a screen, or with DCRT_IME_TEXT
+ * set, the dialog finishes on the next poll as if Enter was pressed, with
+ * the preset text, else DCRT_IME_TEXT, else a short default.
+ * SceImeDialogParam: title at +40, maxTextLength at +44, initialText at
+ * +48 and inputTextBuffer at +52 (all text UTF-16). */
+#define IME_BUTTON_CLOSE 1
 #define IME_BUTTON_ENTER 2
 #define DIALOG_STATUS_RUNNING 1
 
 static int g_ime_state; /* 0 none, 1 running, 2 finished */
+static int g_ime_osk, g_ime_button;
+static uint16_t *g_ime_out;
+static uint32_t g_ime_max;
 
 static int hle_sceImeDialogInit(const uint8_t *param)
 {
     if (!param)
         return 0x80020003; /* invalid argument */
+    const uint16_t *title =
+        (const uint16_t *)(uintptr_t)*(const uint32_t *)(param + 40);
     uint32_t max = *(const uint32_t *)(param + 44);
     const uint16_t *init =
         (const uint16_t *)(uintptr_t)*(const uint32_t *)(param + 48);
     uint16_t *out = (uint16_t *)(uintptr_t)*(const uint32_t *)(param + 52);
+    g_ime_out = out;
+    g_ime_max = max;
+    g_ime_button = IME_BUTTON_ENTER;
+    const char *env = getenv("DCRT_IME_TEXT");
+    g_ime_osk = !(env && *env) && out && max && osk_open(title, init, max) == 0;
     if (out && max) {
         uint32_t n = 0;
         if (init)
             for (; n < max && init[n]; n++)
                 out[n] = init[n];
-        if (!n) {
-            const char *s = getenv("DCRT_IME_TEXT");
-            if (!s || !*s)
-                s = "Good luck!";
+        if (!n && !g_ime_osk) {
+            const char *s = env && *env ? env : "Good luck!";
             for (; n < max && s[n]; n++)
                 out[n] = (uint8_t)s[n];
         }
         out[n < max ? n : max] = 0;
     }
-    fprintf(stderr, "[dcrt] ime: text dialog opened (answers at once, max %u chars)\n", max);
+    fprintf(stderr, "[dcrt] ime: text dialog opened (%s, max %u chars)\n",
+            g_ime_osk ? "on-screen keyboard" : "answers at once", max);
     g_ime_state = DIALOG_STATUS_RUNNING;
     return 0;
 }
 
 static int hle_sceImeDialogGetStatus(void)
 {
-    if (g_ime_state == DIALOG_STATUS_RUNNING)
+    if (g_ime_state != DIALOG_STATUS_RUNNING)
+        return g_ime_state;
+    if (!g_ime_osk) {
         g_ime_state = DIALOG_STATUS_FINISHED;
+        return g_ime_state;
+    }
+    /* The game may stop drawing while a system dialog is up: keep the
+     * keyboard on screen and the controller read. */
+    video_refresh_if_idle(100);
+    int st = osk_state();
+    if (st) {
+        if (st == 1)
+            osk_text(g_ime_out, g_ime_max);
+        g_ime_button = st == 1 ? IME_BUTTON_ENTER : IME_BUTTON_CLOSE;
+        osk_close();
+        fprintf(stderr, "[dcrt] ime: keyboard %s\n", st == 1 ? "done" : "cancelled");
+        g_ime_state = DIALOG_STATUS_FINISHED;
+    }
     return g_ime_state;
 }
 
@@ -184,13 +212,16 @@ static int hle_sceImeDialogGetResult(int32_t *result)
     if (!result)
         return 0x80020003;
     memset(result, 0, 36);
-    result[1] = IME_BUTTON_ENTER;
+    result[1] = g_ime_button;
     return 0;
 }
 
 static int hle_sceImeDialogTerm(void)
 {
+    if (g_ime_osk)
+        osk_close();
     g_ime_state = 0;
+    g_ime_osk = 0;
     return 0;
 }
 

@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <string.h>
+#include <time.h>
 
 #include <GLES2/gl2.h>
 #include <SDL.h>
@@ -69,6 +70,9 @@ SDL_FUNCS(X)
     X(void, glDisable, (GLenum))                                            \
     X(void, glDrawArrays, (GLenum, GLint, GLsizei))                         \
     X(void, glActiveTexture, (GLenum))                                      \
+    X(void, glEnable, (GLenum))                                             \
+    X(void, glBlendFunc, (GLenum, GLenum))                                  \
+    X(void, glBlendEquation, (GLenum))                                      \
     X(void, glColorMask, (GLboolean, GLboolean, GLboolean, GLboolean))      \
     X(const GLubyte *, glGetString, (GLenum))
 
@@ -84,7 +88,14 @@ static SDL_Window *g_window;
 static SDL_GLContext g_ctx;
 static SDL_GameController *g_pad;
 static int g_win_w, g_win_h;
-static GLuint g_tex, g_prog;
+static GLuint g_tex, g_prog, g_prog_ov, g_tex_ov;
+static VideoInputHook g_input_hook;
+static VideoOverlayHook g_overlay_hook;
+/* The last picture shown, to show again when the game stops presenting
+ * (while a system dialog is open). */
+static GLuint g_last_tex;
+static uint32_t g_last_w, g_last_h;
+static struct timespec g_last_present;
 static int g_gles3;
 /* The GL context can be current in one thread at a time. Users take it
  * with video_gl_acquire (it nests) and give it back with video_gl_release,
@@ -151,6 +162,11 @@ static const char *k_fs =
     "varying vec2 uv;\n"
     "uniform sampler2D tex;\n"
     "void main() { gl_FragColor = vec4(texture2D(tex, uv).rgb, 1.0); }\n";
+static const char *k_fs_overlay =
+    "precision mediump float;\n"
+    "varying vec2 uv;\n"
+    "uniform sampler2D tex;\n"
+    "void main() { gl_FragColor = texture2D(tex, uv); }\n";
 
 static void open_controller(void)
 {
@@ -230,6 +246,19 @@ int video_init(void)
     p_glAttachShader(g_prog, compile(GL_FRAGMENT_SHADER, k_fs));
     p_glBindAttribLocation(g_prog, 0, "pos");
     p_glLinkProgram(g_prog);
+    g_prog_ov = p_glCreateProgram();
+    p_glAttachShader(g_prog_ov, compile(GL_VERTEX_SHADER, k_vs));
+    p_glAttachShader(g_prog_ov, compile(GL_FRAGMENT_SHADER, k_fs_overlay));
+    p_glBindAttribLocation(g_prog_ov, 0, "pos");
+    p_glLinkProgram(g_prog_ov);
+    p_glGenTextures(1, &g_tex_ov);
+    p_glBindTexture(GL_TEXTURE_2D, g_tex_ov);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, VIDEO_OVERLAY_W, VIDEO_OVERLAY_H, 0, GL_RGBA,
+                   GL_UNSIGNED_BYTE, NULL);
     p_glGenTextures(1, &g_tex);
     p_glBindTexture(GL_TEXTURE_2D, g_tex);
     p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -358,16 +387,24 @@ static void pump(void)
             if (k[keys[i].sc])
                 b |= keys[i].vita;
     }
+    /* Select + Start held together quits, the usual handheld convention.
+     * _exit, not exit: library destructors hang while the game's threads
+     * still run. */
+    if ((b & (B_SELECT | B_START)) == (B_SELECT | B_START) && getenv("DCRT_NO_QUIT_COMBO") == NULL) {
+        fprintf(stderr, "[dcrt] Select+Start: quitting\n");
+        fflush(NULL);
+        _exit(0);
+    }
+    /* An open overlay (the on-screen keyboard) takes the controller. */
+    if (g_input_hook && g_input_hook(b, s.lx, s.ly)) {
+        b = 0;
+        s.lx = s.ly = s.rx = s.ry = 128;
+    }
     s.buttons = b;
     if (b != g_state.buttons && getenv("DCRT_TRACE_INPUT"))
         fprintf(stderr, "[dcrt] input: buttons %#06x sticks %u %u %u %u\n", b, s.lx, s.ly,
                 s.rx, s.ry);
     g_state = s;
-    /* Select + Start held together quits, the usual handheld convention. */
-    if ((b & (B_SELECT | B_START)) == (B_SELECT | B_START) && getenv("DCRT_NO_QUIT_COMBO") == NULL) {
-        fprintf(stderr, "[dcrt] Select+Start: quitting\n");
-        exit(0);
-    }
 }
 
 void video_read_pad(VideoPad *pad)
@@ -428,6 +465,32 @@ static void draw_and_swap(GLuint tex, uint32_t width, uint32_t height)
         p_glEnableVertexAttribArray(0);
         p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     }
+    int dirty = 0;
+    const uint8_t *ov = g_overlay_hook ? g_overlay_hook(&dirty) : NULL;
+    if (ov) {
+        p_glActiveTexture(GL_TEXTURE0);
+        p_glBindTexture(GL_TEXTURE_2D, g_tex_ov);
+        if (dirty) {
+            p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, VIDEO_OVERLAY_W, VIDEO_OVERLAY_H, GL_RGBA,
+                              GL_UNSIGNED_BYTE, ov);
+        }
+        p_glUseProgram(g_prog_ov);
+        p_glUniform1i(p_glGetUniformLocation(g_prog_ov, "tex"), 0);
+        p_glBindBuffer(GL_ARRAY_BUFFER, 0);
+        static const float quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+        p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
+        p_glEnableVertexAttribArray(0);
+        p_glEnable(GL_BLEND);
+        p_glBlendEquation(GL_FUNC_ADD);
+        p_glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        p_glDisable(GL_BLEND);
+    }
+    g_last_tex = tex;
+    g_last_w = width;
+    g_last_h = height;
+    clock_gettime(CLOCK_MONOTONIC, &g_last_present);
     p_SDL_GL_SwapWindow(g_window);
     pump();
 }
@@ -471,6 +534,37 @@ void video_present_texture(unsigned tex, uint32_t width, uint32_t height)
         return;
     pthread_mutex_lock(&g_lock);
     draw_and_swap(tex, width, height);
+    pthread_mutex_unlock(&g_lock);
+    video_gl_release();
+}
+
+void video_set_hooks(VideoInputHook input, VideoOverlayHook overlay)
+{
+    pthread_mutex_lock(&g_lock);
+    g_input_hook = input;
+    g_overlay_hook = overlay;
+    pthread_mutex_unlock(&g_lock);
+}
+
+void video_refresh_if_idle(unsigned ms)
+{
+    if (!g_active || !g_last_tex)
+        return;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    int64_t el = (int64_t)(now.tv_sec - g_last_present.tv_sec) * 1000 +
+                 (now.tv_nsec - g_last_present.tv_nsec) / 1000000;
+    if (el < (int64_t)ms) {
+        /* Still read the controller for the overlay. */
+        pthread_mutex_lock(&g_lock);
+        pump();
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
+    if (video_gl_acquire())
+        return;
+    pthread_mutex_lock(&g_lock);
+    draw_and_swap(g_last_tex, g_last_w, g_last_h);
     pthread_mutex_unlock(&g_lock);
     video_gl_release();
 }

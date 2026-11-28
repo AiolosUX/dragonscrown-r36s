@@ -436,3 +436,58 @@ const HleNamed hle_pvf_table[] = {
     HLE("ScePvf", scePvfGetCharGlyphImage),
 };
 const unsigned hle_pvf_count = sizeof(hle_pvf_table) / sizeof(hle_pvf_table[0]);
+
+/* ---- text for dcrt's own overlays (the on-screen keyboard) -------------- */
+
+static FT_Face g_ui_face;
+static int g_ui_tried, g_ui_px;
+
+int pvf_ui_text(uint8_t *rgba, int w, int h, int x, int y, int px,
+                const uint16_t *text, int n, uint32_t rgb)
+{
+    pthread_mutex_lock(&g_lock);
+    if (!g_ui_tried) {
+        g_ui_tried = 1;
+        g_ui_face = load_face();
+    }
+    FT_Face f = g_ui_face;
+    if (!f) {
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    if (px != g_ui_px) {
+        p_FT_Set_Char_Size(f, 0, px * 64, 72, 72);
+        g_ui_px = px;
+    }
+    int pen = x;
+    for (int i = 0; i < n && text[i]; i++) {
+        if (p_FT_Load_Char(f, text[i], FT_LOAD_RENDER))
+            continue;
+        const FT_GlyphSlot g = f->glyph;
+        const FT_Bitmap *bm = &g->bitmap;
+        if (rgba)
+            for (unsigned r = 0; r < bm->rows; r++) {
+                int yy = y - g->bitmap_top + (int)r;
+                if (yy < 0 || yy >= h)
+                    continue;
+                for (unsigned c = 0; c < bm->width; c++) {
+                    int xx = pen + g->bitmap_left + (int)c;
+                    if (xx < 0 || xx >= w)
+                        continue;
+                    unsigned a = bm->buffer[r * bm->pitch + c];
+                    if (!a)
+                        continue;
+                    uint8_t *d = rgba + 4 * ((size_t)yy * w + xx);
+                    for (int k = 0; k < 3; k++) {
+                        unsigned s = (rgb >> (8 * k)) & 0xff;
+                        d[k] = (uint8_t)((s * a + d[k] * (255 - a)) / 255);
+                    }
+                    if (a > d[3])
+                        d[3] = (uint8_t)a;
+                }
+            }
+        pen += (int)(g->advance.x >> 6);
+    }
+    pthread_mutex_unlock(&g_lock);
+    return pen - x;
+}
