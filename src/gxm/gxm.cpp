@@ -649,7 +649,7 @@ struct TextureEntry {
     uint64_t hash = 0;
     uint32_t size = 0;
     uint32_t checked_frame = ~0u;
-    uint64_t sample_hash = 0; // textures over 256 KB, see texture_sample_hash
+    uint64_t sample_hash = 0; // textures over 64 KB, see texture_sample_hash
     bool ok = false;
     bool async_pending = false; // a background decode is under way
 };
@@ -725,16 +725,24 @@ uint64_t hash_memory(const void *data, size_t size) {
     return (static_cast<uint64_t>(a) << 32) | (b ^ static_cast<uint32_t>(size));
 }
 
-// Textures over 256 KB are checked by sampling 1024 slices of 64 bytes
-// each frame (the game streams whole pictures in, which this catches), with
-// a full hash every 32 frames. A full check of every large texture each
-// frame cost 20-35 ms on the O30S. DCRT_TEX_FULLHASH=1 always hashes all.
+// Bytes hashed per stats period (TRACE_GXM): full hashes and samples.
+uint64_t g_hash_full_bytes, g_hash_sample_bytes;
+
+// Textures over 64 KB (DCRT_TEX_SAMPLE_MIN) are checked each frame by
+// sampling 64-byte slices covering an eighth of them (at most 64 KB; the
+// game streams whole pictures in, which this catches), with a full hash
+// every 32 frames, staggered so the big textures don't all fall on one frame.
+// A full check of every large texture each frame cost 20-35 ms on the O30S,
+// and of every mid-size one about 7 ms in gameplay. DCRT_TEX_FULLHASH=1
+// always hashes all.
 uint64_t texture_sample_hash(const uint8_t *p, size_t size) {
-    constexpr size_t slices = 1024, slice = 64;
+    constexpr size_t slice = 64;
+    const size_t slices = std::clamp<size_t>(size / 8 / slice, 64, 1024);
     uint64_t h = 0;
     const size_t step = size / slices;
     for (size_t i = 0; i < slices; i++)
         h = (h * 1099511628211ull) ^ hash_memory(p + i * step, slice);
+    g_hash_sample_bytes += slices * slice;
     return h;
 }
 
@@ -846,14 +854,17 @@ void bind_texture(GLuint unit, const SceGxmTexture &t, const Surface *current_ta
         {
             ProfTimer pt(PROF_TEX_HASH);
             const uint8_t *data = gptr<const uint8_t>(address);
-            const bool big = e.size > 256 * 1024 && !full_hash;
+            static const uint32_t sample_min = std::getenv("DCRT_TEX_SAMPLE_MIN")
+                ? static_cast<uint32_t>(std::strtoul(std::getenv("DCRT_TEX_SAMPLE_MIN"), nullptr, 10)) : 64u * 1024;
+            const bool big = e.size > sample_min && !full_hash;
             if (big) {
                 const uint64_t sh = texture_sample_hash(data, e.size);
                 changed |= sh != e.sample_hash;
                 e.sample_hash = sh;
             }
-            if (!big || changed || g_frame % 32 == 0) {
+            if (!big || changed || ((g_frame + (address >> 7)) & 31) == 0) {
                 h = hash_memory(data, e.size);
+                g_hash_full_bytes += e.size;
                 changed |= h != e.hash;
             }
         }
@@ -3664,6 +3675,9 @@ static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, co
                 g_prof[PROF_TEX_UPLOAD] * f, g_prof[PROF_SHADER] * f, g_prof[PROF_GL_DRAW] * f,
                 g_prof[PROF_PROGRAM] * f, g_prof[PROF_UNIFORMS] * f, g_prof[PROF_STATE] * f, g_prof[PROF_ATTRIBS] * f,
                 g_prof[PROF_BATCH] * f, g_prof[PROF_END_SCENE] * f, g_prof[PROF_PRESENT] * f, frame_ms - gl);
+            GXM_LOG("frame %u texture checks: %.0f KB full hashes + %.0f KB samples a frame\n", g_frame,
+                g_hash_full_bytes / 60.0 / 1024, g_hash_sample_bytes / 60.0 / 1024);
+            g_hash_full_bytes = g_hash_sample_bytes = 0;
             GXM_LOG("frame %u draw detail: batch flush pack %.1f, buffer upload %.1f, setup %.1f, glDrawElements %.1f;"
                     " single draws uniforms %.1f, glDrawElements %.1f; batch keys %.1f ms/frame\n",
                 g_frame, g_prof[PROF_F_PACK] * f, g_prof[PROF_F_UPLOAD] * f, g_prof[PROF_F_SETUP] * f,
