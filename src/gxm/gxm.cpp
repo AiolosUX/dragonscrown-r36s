@@ -700,7 +700,44 @@ void bind_texture(GLuint unit, const SceGxmTexture &t, const Surface *current_ta
     // A colour surface the game drew earlier: sample the GL picture.
     auto surface = g_surfaces.find(address);
     if (surface != g_surfaces.end() && &surface->second != current_target && surface->second.texture) {
-        glBindTexture(GL_TEXTURE_2D, surface->second.texture);
+        const Surface &s = surface->second;
+        const uint32_t tw = gxm::get_width(t), th = gxm::get_height(t);
+        GLuint tex = s.texture;
+        // The game may sample a surface through a texture larger than the
+        // surface (the intro's caption composite reads a 960x544 surface as
+        // 1024x1024), so its coordinates are fractions of that size. Copy
+        // the picture into the top left of a texture of that size, as it
+        // sits in memory. DCRT_SURFACE_VIEW=0 binds the surface as is.
+        static const bool views = !std::getenv("DCRT_SURFACE_VIEW") || env_flag("DCRT_SURFACE_VIEW");
+        if (views && (tw > s.width || th > s.height) && color_internal_format(s.format) == GL_RGBA8) {
+            struct View { GLuint tex = 0; uint32_t w = 0, h = 0; };
+            static std::unordered_map<uint64_t, View> view_of;
+            const uint32_t vw = std::max<uint32_t>(1, static_cast<uint32_t>(
+                static_cast<uint64_t>(tw) * s.gl_width / s.width));
+            const uint32_t vh = std::max<uint32_t>(1, static_cast<uint32_t>(
+                static_cast<uint64_t>(th) * s.gl_height / s.height));
+            View &v = view_of[(static_cast<uint64_t>(address) << 24) ^ (static_cast<uint64_t>(tw) << 12) ^ th];
+            if (!v.tex || v.w != vw || v.h != vh) {
+                if (!v.tex)
+                    glGenTextures(1, &v.tex);
+                glBindTexture(GL_TEXTURE_2D, v.tex);
+                std::vector<uint8_t> zero(static_cast<size_t>(vw) * vh * 4, 0);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(vw), static_cast<GLsizei>(vh), 0, GL_RGBA,
+                    GL_UNSIGNED_BYTE, zero.data());
+                v.w = vw;
+                v.h = vh;
+                GXM_LOG("surface %#x (%ux%u) sampled as a %ux%u texture: drawn through a copy\n", address, s.width,
+                    s.height, tw, th);
+            }
+            glBindTexture(GL_TEXTURE_2D, v.tex);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, s.fbo);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, static_cast<GLsizei>(std::min(vw, s.gl_width)),
+                static_cast<GLsizei>(std::min(vh, s.gl_height)));
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, current_target ? current_target->fbo : 0);
+            tex = v.tex;
+        }
+        glBindTexture(GL_TEXTURE_2D, tex);
         dcgxm::apply_sampler_state(t, GL_TEXTURE_2D);
         if (!no_swizzle)
             dcgxm::apply_swizzle(format, GL_TEXTURE_2D);
