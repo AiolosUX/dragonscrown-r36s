@@ -489,7 +489,7 @@ void pack_upload() {
 // By default surfaces are drawn no bigger than the screen shows them: a
 // 640x480 screen shows the Vita's 960x544 at 640x363, so 0.667. The GPU's
 // fragment work falls with the pixel count, with little visible loss.
-// Performance mode (on unless DCRT_PERFORMANCE=0) lowers that default to 3/4.
+// Performance mode (on unless DCRT_PERFORMANCE=0) halves that default.
 float res_scale() {
     static const float f = [] {
         const char *v = std::getenv("DCRT_RES_SCALE");
@@ -502,11 +502,12 @@ float res_scale() {
         if (w <= 0 || h <= 0)
             return 1.0f;
         float x = std::max(0.5f, std::min({1.0f, w / 960.0f, h / 544.0f}));
-        // Performance mode, the default: 3/4 of that, e.g. 0.5 on 640x480,
-        // for more speed at some sharpness. DCRT_PERFORMANCE=0 (the
-        // launcher's performance=0 setting) keeps the sharper size.
+        // Performance mode, the default: half of that, e.g. 0.333 on
+        // 640x480 and 0.5 on 1024x768 or larger, for more speed; the art
+        // stays clean when scaled up. DCRT_PERFORMANCE=0 (the launcher's
+        // performance=0 setting) keeps the sharper size.
         if (!std::getenv("DCRT_PERFORMANCE") || env_flag("DCRT_PERFORMANCE"))
-            x = std::max(0.25f, x * 0.75f);
+            x = std::max(0.25f, x * 0.5f);
         GXM_LOG("surfaces drawn at %.3f of their size for a %dx%d screen\n", x, w, h);
         return x;
     }();
@@ -2752,6 +2753,10 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
 }
 
 } // namespace
+
+namespace dcgxm {
+float render_scale() { return res_scale(); }
+} // namespace dcgxm
 
 // ============================================================================
 // Exports. Names match the Vita functions with an hle_ prefix.

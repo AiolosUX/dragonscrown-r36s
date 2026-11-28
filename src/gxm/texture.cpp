@@ -538,11 +538,9 @@ bool upload_texture(const SceGxmTexture &gxm_texture) {
             const char *v = std::getenv("DCRT_TEX_HALF");
             if (v)
                 return static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
-            // By screen: below the Vita's 960x544 (640x480, 720x720) the
-            // 1024s are halved too; on larger screens only the 2048s.
-            int w = 0, h = 0;
-            video_window_size(&w, &h);
-            return (w && h && (w < 960 || h < 544)) ? 1024u : 2048u;
+            // By render size: when surfaces are drawn at half the Vita's
+            // size or less the 1024s are halved too; otherwise only the 2048s.
+            return render_scale() <= 0.5f ? 1024u : 2048u;
         }();
         const int bc_fmt = base_format == SCE_GXM_TEXTURE_BASE_FORMAT_UBC1 ? 1
             : base_format == SCE_GXM_TEXTURE_BASE_FORMAT_UBC2 ? 2

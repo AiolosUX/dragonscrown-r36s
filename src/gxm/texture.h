@@ -24,6 +24,8 @@ bool upload_texture(const SceGxmTexture &texture);
 // Set when the driver samples S3TC (BC1-3): those textures are then
 // uploaded compressed instead of decoded on the CPU.
 extern bool g_s3tc;
+// The scale surfaces are drawn at (gxm.cpp).
+float render_scale();
 // Milliseconds the last upload_texture spent decoding/unswizzling on the
 // CPU and in glTexImage2D.
 extern double g_upload_cpu_ms, g_upload_gl_ms;
