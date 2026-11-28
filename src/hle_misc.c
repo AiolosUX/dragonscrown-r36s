@@ -130,15 +130,35 @@ static int hle_sceRtcGetCurrentClockLocalTime(uint16_t *dt)
 
 static int hle_sceDisplayWaitVblankStart(void)
 {
-    /* Sleep to the next 60 Hz boundary of the monotonic clock. */
+    /* At most one return per 60 Hz frame, timed from the last return. The
+     * screen's own vsync already paces the picture; sleeping to a fixed
+     * clock grid on top of it (the old way) made a frame that just missed a
+     * vblank wait for a second, unrelated boundary, so scenes at 50-59 fps
+     * fell to 30. DCRT_VBLANK_GRID=1 restores the grid. */
+    static uint64_t last;
+    static int grid = -1;
+    if (grid < 0) {
+        const char *g = getenv("DCRT_VBLANK_GRID");
+        grid = g && g[0] == '1';
+    }
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t now = (uint64_t)ts.tv_sec * 1000000000u + ts.tv_nsec;
+    const uint64_t now = (uint64_t)ts.tv_sec * 1000000000u + ts.tv_nsec;
     const uint64_t frame = 16666667u;
-    uint64_t next = (now / frame + 1) * frame;
+    uint64_t next;
+    if (grid) {
+        next = (now / frame + 1) * frame;
+    } else {
+        next = last + frame;
+        if (now + 1000000u >= next) { /* late already (1 ms slack): no wait */
+            last = now;
+            return 0;
+        }
+    }
     ts.tv_sec = next / 1000000000u;
     ts.tv_nsec = next % 1000000000u;
     clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+    last = next;
     return 0;
 }
 
