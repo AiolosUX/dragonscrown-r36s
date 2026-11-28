@@ -94,11 +94,38 @@ static int trace_reads(void)
     return left > 0 ? left-- : 0;
 }
 
+static uint32_t crc32_of(const void *data, size_t n)
+{
+    const uint8_t *p = data;
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int k = 0; k < 8; k++)
+            c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+    }
+    return ~c;
+}
+
+static void log_chunks(const char *what, const uint8_t *buf, size_t n)
+{
+    for (size_t at = 0; at < n; at += 1048576) {
+        size_t len = n - at < 1048576 ? n - at : 1048576;
+        const uint8_t *q = buf + at;
+        fprintf(stderr, "[dcrt] io: %s +%#zx len %#zx crc %08x first %02x%02x%02x%02x%02x%02x%02x%02x %02x%02x%02x%02x%02x%02x%02x%02x\n",
+                what, at, len, crc32_of(q, len), q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9],
+                q[10], q[11], q[12], q[13], q[14], q[15]);
+    }
+}
+
 static int hle_sceIoRead(int fd, void *buf, uint32_t size)
 {
     ssize_t n = read(fd, buf, size);
     if (getenv("DCRT_TRACE_IO"))
+    {
         fprintf(stderr, "[dcrt] io: read fd %d size %u -> %d\n", fd, size, (int)n);
+        if (n >= 65536)
+            log_chunks("read", buf, (size_t)n);
+    }
     return n < 0 ? SCE_ERRNO(errno) : (int)n;
 }
 
@@ -296,6 +323,10 @@ static int hle_sceAppUtilSaveDataDataSave(const uint8_t *slot, const uint8_t *fi
         if (fd < 0) {
             fprintf(stderr, "[dcrt] apputil:   cannot open %s (errno %d)\n", host, errno);
             return (int)0x80100643; /* SCE_APPUTIL_ERROR_SAVEDATA_NO_SPACE_FS */
+        }
+        if (buf && size && getenv("DCRT_TRACE_IO")) {
+            fprintf(stderr, "[dcrt] apputil:   buf %p\n", buf);
+            log_chunks("save", buf, size);
         }
         ssize_t n = buf && size ? pwrite(fd, buf, size, (off_t)offset) : 0;
         fsync(fd);
