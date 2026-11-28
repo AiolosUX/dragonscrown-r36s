@@ -155,6 +155,31 @@ static void on_fault(int sig, siginfo_t *si, void *ctx)
             pk = *end ? end + 1 : end;
         }
     }
+    /* DCRT_PEEK_RANGE=start,len: every printable string of 4+ chars in
+     * that part of the game image, with its address. */
+    {
+        const char *pr = getenv("DCRT_PEEK_RANGE");
+        if (pr) {
+            char *end;
+            unsigned long a = strtoul(pr, &end, 16), len = *end ? strtoul(end + 1, NULL, 16) : 0;
+            if (a >= 0x81000000ul && a + len <= 0x82000000ul && len <= 0x10000) {
+                const unsigned char *p = (const unsigned char *)a;
+                unsigned long i = 0;
+                while (i < len) {
+                    unsigned long j = i;
+                    while (j < len && p[j] >= 0x20 && p[j] < 0x7f)
+                        j++;
+                    if (j - i >= 4 && (j == len || p[j] == 0)) {
+                        n = snprintf(buf, sizeof(buf), "[dcrt] str %#lx: \"%.*s\"\n", a + i, (int)(j - i > 200 ? 200 : j - i),
+                                     (const char *)p + i);
+                        if (n > 0)
+                            (void)!write(2, buf, (size_t)n);
+                    }
+                    i = j + 1;
+                }
+            }
+        }
+    }
     if (g_crash_dump) {
         dump_reg_targets(mc);
         if (mc->arm_sp)
