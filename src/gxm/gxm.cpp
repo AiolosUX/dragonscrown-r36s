@@ -649,6 +649,7 @@ struct TextureEntry {
     uint64_t hash = 0;
     uint32_t size = 0;
     uint32_t checked_frame = ~0u;
+    uint32_t used_frame = 0; // last bind, for evicting old textures
     uint64_t sample_hash = 0; // textures over 64 KB, see texture_sample_hash
     bool ok = false;
     bool async_pending = false; // a background decode is under way
@@ -707,6 +708,29 @@ struct KeyHash {
 };
 
 std::unordered_map<std::array<uint32_t, 4>, TextureEntry, KeyHash> g_textures;
+
+// GL textures not bound for DCRT_TEX_EVICT frames (default 1800, about
+// 30-60 s) are deleted; they come back on their next use. Without this every
+// texture the game ever showed stayed in memory (RAM grew ~10 MB a minute
+// in a stage on the O30S). 0 keeps everything.
+uint32_t g_tex_evicted;
+void texture_evict() {
+    static const uint32_t age = std::getenv("DCRT_TEX_EVICT")
+        ? static_cast<uint32_t>(std::strtoul(std::getenv("DCRT_TEX_EVICT"), nullptr, 10)) : 1800u;
+    if (!age || g_frame % 120 != 0 || g_frame < age)
+        return;
+    for (auto it = g_textures.begin(); it != g_textures.end();) {
+        TextureEntry &e = it->second;
+        if (!e.async_pending && g_frame - e.used_frame > age) {
+            if (e.texture)
+                glDeleteTextures(1, &e.texture);
+            it = g_textures.erase(it);
+            g_tex_evicted++;
+        } else {
+            ++it;
+        }
+    }
+}
 
 uint64_t hash_memory(const void *data, size_t size) {
     const uint8_t *p = static_cast<const uint8_t *>(data);
@@ -830,6 +854,7 @@ void bind_texture(GLuint unit, const SceGxmTexture &t, const Surface *current_ta
     key[3] &= 0xF3FFFFFFu;
 
     TextureEntry &e = g_textures[key];
+    e.used_frame = g_frame;
     const GLenum target = dcgxm::texture_target(t);
     if (e.async_pending && e.texture) {
         glBindTexture(e.target, e.texture);
@@ -3475,6 +3500,12 @@ long proc_kb(const char *file, const char *key) {
     std::fclose(f);
     return v;
 }
+double tex_mb() {
+    uint64_t b = 0;
+    for (auto &t : g_textures)
+        b += t.second.size;
+    return b / 1048576.0;
+}
 void sample_ram() {
     rss_kb = proc_kb("/proc/self/status", "VmRSS:");
     hwm_kb = std::max(hwm_kb, proc_kb("/proc/self/status", "VmHWM:"));
@@ -3532,9 +3563,10 @@ void frame(uint64_t prep, uint64_t present) {
         const double prep_ms = m_prep * f, pres_ms = m_present * f;
         std::fprintf(stderr,
             "[dcrt] perf minute %u: avg %.1f fps, slowest second %.1f fps, worst frame %.0f ms;"
-            " per frame game %.1f + draw prep %.1f + present/GPU wait %.1f ms; RSS %ld MB, available %ld MB\n",
+            " per frame game %.1f + draw prep %.1f + present/GPU wait %.1f ms; RSS %ld MB, available %ld MB;"
+            " %zu textures (%.0f MB), %u evicted, %zu surfaces\n",
             ++m_idx, 1000.0 / avg, m_minwin, m_max, std::max(0.0, avg - prep_ms - pres_ms), prep_ms, pres_ms,
-            rss_kb / 1024, avail_kb / 1024);
+            rss_kb / 1024, avail_kb / 1024, g_textures.size(), tex_mb(), g_tex_evicted, g_surfaces.size());
         m_frames = 0;
         m_ms = m_max = 0;
         m_minwin = 1e9;
@@ -3616,6 +3648,7 @@ static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, co
     g_vertex_ring.frame_done(g_frame);
     g_index_ring.frame_done(g_frame);
     g_uniform_ring.frame_done(g_frame);
+    texture_evict();
     g_frame++;
     perf::frame(g_prof[PROF_DRAW] + g_prof[PROF_END_SCENE], g_prof[PROF_PRESENT]);
     if (g_trace && (g_frame <= 3 || g_frame % 60 == 0)) {
