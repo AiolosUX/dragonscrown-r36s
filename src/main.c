@@ -224,6 +224,13 @@ static void install_fault_handlers(void)
  * handler in front of ours; it re-raises the signal, and the report then
  * shows that raise instead of the real fault. Called again once video is up:
  * names any handler it replaces and puts ours back. */
+static void on_quit_signal(int sig)
+{
+    static const char msg[] = "[dcrt] quit signal\n";
+    (void)!write(2, msg, sizeof(msg) - 1);
+    _exit(sig == SIGTERM ? 0 : 128 + sig);
+}
+
 void dc_reinstall_fault_handlers(const char *when)
 {
     static const int sigs[] = { SIGILL, SIGSEGV, SIGBUS, SIGTRAP };
@@ -247,6 +254,11 @@ void dc_reinstall_fault_handlers(const char *when)
         sa.sa_flags = SA_SIGINFO;
         sigaction(sigs[i], &sa, NULL);
     }
+    /* SIGTERM/SIGINT (a launcher or timeout stopping the game): leave at
+     * once. SDL's own handler only queues a quit event, which is not read
+     * while a frame is stuck, and exit() hung in library cleanup. */
+    signal(SIGTERM, on_quit_signal);
+    signal(SIGINT, on_quit_signal);
 }
 
 int main(int argc, char **argv)

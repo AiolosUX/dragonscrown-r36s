@@ -490,6 +490,7 @@ struct Surface {
 };
 
 std::unordered_map<uint32_t, Surface> g_surfaces;
+void gl_cache_reset();
 
 GLenum color_internal_format(uint32_t color_format) {
     switch (gxm::get_base_format(static_cast<SceGxmColorFormat>(color_format))) {
@@ -1113,6 +1114,126 @@ void write_back(const Surface &s) {
     glReadPixels(0, 0, static_cast<GLsizei>(s.width), static_cast<GLsizei>(s.height), GL_RGBA,
         GL_UNSIGNED_BYTE, gptr<void>(s.address));
     glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    gl_cache_reset();
+}
+
+
+// ---- GL state cache --------------------------------------------------------
+// draw() sets its whole state on every draw; with ~600 draws a frame the
+// repeated calls cost the Mali driver time. These skip a call that would
+// not change anything. Anything else that changes GL state (presenting,
+// surface setup, probes) calls gl_cache_reset(). DCRT_GL_CACHE=0: off.
+struct GlCache {
+    int caps[5] = { -1, -1, -1, -1, -1 }; // blend, depth, stencil, scissor, cull
+    GLint viewport[4] = { -1, -1, -1, -1 }, scissor[4] = { -1, -1, -1, -1 };
+    GLenum blend_eq[2] = { 0, 0 }, blend_f[4] = { 0, 0, 0, 0 };
+    int color_mask = -1, depth_mask = -1;
+    GLenum depth_func = 0, cull = 0;
+    GLuint program = ~0u, fbo = ~0u;
+    GLenum st_op[3] = { 0, 0, 0 }, st_func = 0;
+    GLint st_ref = -1;
+    GLuint st_cmask = ~0u, st_wmask = ~0u;
+    bool depth_range = false;
+};
+GlCache g_glc;
+const bool g_gl_cache = !std::getenv("DCRT_GL_CACHE") || env_flag("DCRT_GL_CACHE");
+void gl_cache_reset() { g_glc = GlCache{}; }
+int cap_slot(GLenum cap) {
+    switch (cap) {
+    case GL_BLEND: return 0;
+    case GL_DEPTH_TEST: return 1;
+    case GL_STENCIL_TEST: return 2;
+    case GL_SCISSOR_TEST: return 3;
+    case GL_CULL_FACE: return 4;
+    default: return -1;
+    }
+}
+void c_glEnable(GLenum cap) {
+    const int i = cap_slot(cap);
+    if (g_gl_cache && i >= 0 && g_glc.caps[i] == 1) return;
+    if (i >= 0) g_glc.caps[i] = 1;
+    glEnable(cap);
+}
+void c_glDisable(GLenum cap) {
+    const int i = cap_slot(cap);
+    if (g_gl_cache && i >= 0 && g_glc.caps[i] == 0) return;
+    if (i >= 0) g_glc.caps[i] = 0;
+    glDisable(cap);
+}
+void c_glViewport(GLint x, GLint y, GLsizei w, GLsizei h) {
+    GLint *v = g_glc.viewport;
+    if (g_gl_cache && v[0] == x && v[1] == y && v[2] == w && v[3] == h) return;
+    v[0] = x; v[1] = y; v[2] = w; v[3] = h;
+    glViewport(x, y, w, h);
+}
+void c_glScissor(GLint x, GLint y, GLsizei w, GLsizei h) {
+    GLint *v = g_glc.scissor;
+    if (g_gl_cache && v[0] == x && v[1] == y && v[2] == w && v[3] == h) return;
+    v[0] = x; v[1] = y; v[2] = w; v[3] = h;
+    glScissor(x, y, w, h);
+}
+void c_glBlendEquationSeparate(GLenum a, GLenum b) {
+    if (g_gl_cache && g_glc.blend_eq[0] == a && g_glc.blend_eq[1] == b) return;
+    g_glc.blend_eq[0] = a; g_glc.blend_eq[1] = b;
+    glBlendEquationSeparate(a, b);
+}
+void c_glBlendFuncSeparate(GLenum a, GLenum b, GLenum c, GLenum d) {
+    GLenum *f = g_glc.blend_f;
+    if (g_gl_cache && f[0] == a && f[1] == b && f[2] == c && f[3] == d) return;
+    f[0] = a; f[1] = b; f[2] = c; f[3] = d;
+    glBlendFuncSeparate(a, b, c, d);
+}
+void c_glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
+    const int m = (r ? 1 : 0) | (g ? 2 : 0) | (b ? 4 : 0) | (a ? 8 : 0);
+    if (g_gl_cache && g_glc.color_mask == m) return;
+    g_glc.color_mask = m;
+    glColorMask(r, g, b, a);
+}
+void c_glDepthMask(GLboolean m) {
+    if (g_gl_cache && g_glc.depth_mask == (m ? 1 : 0)) return;
+    g_glc.depth_mask = m ? 1 : 0;
+    glDepthMask(m);
+}
+void c_glDepthFunc(GLenum f) {
+    if (g_gl_cache && g_glc.depth_func == f) return;
+    g_glc.depth_func = f;
+    glDepthFunc(f);
+}
+void c_glCullFace(GLenum f) {
+    if (g_gl_cache && g_glc.cull == f) return;
+    g_glc.cull = f;
+    glCullFace(f);
+}
+void c_glUseProgram(GLuint p) {
+    if (g_gl_cache && g_glc.program == p) return;
+    g_glc.program = p;
+    glUseProgram(p);
+}
+void c_glBindFramebuffer(GLenum t, GLuint f) {
+    if (g_gl_cache && g_glc.fbo == f) return;
+    g_glc.fbo = f;
+    glBindFramebuffer(t, f);
+}
+void c_glDepthRangef(GLfloat n, GLfloat f) {
+    if (g_gl_cache && g_glc.depth_range) return; // draw() always sets 0..1
+    g_glc.depth_range = true;
+    glDepthRangef(n, f);
+}
+void c_glStencilOpSeparate(GLenum face, GLenum a, GLenum b, GLenum c) {
+    GLenum *o = g_glc.st_op;
+    if (g_gl_cache && o[0] == a && o[1] == b && o[2] == c) return;
+    o[0] = a; o[1] = b; o[2] = c;
+    glStencilOpSeparate(face, a, b, c);
+}
+void c_glStencilFuncSeparate(GLenum face, GLenum f, GLint ref, GLuint mask) {
+    if (g_gl_cache && g_glc.st_func == f && g_glc.st_ref == ref && g_glc.st_cmask == mask) return;
+    g_glc.st_func = f; g_glc.st_ref = ref; g_glc.st_cmask = mask;
+    glStencilFuncSeparate(face, f, ref, mask);
+}
+void c_glStencilMaskSeparate(GLenum face, GLuint mask) {
+    if (g_gl_cache && g_glc.st_wmask == mask) return;
+    g_glc.st_wmask = mask;
+    glStencilMaskSeparate(face, mask);
 }
 
 int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format, const void *indices,
@@ -1167,10 +1288,10 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     const GLuint program = link_program(vs, fs);
     if (!program)
         return 0;
-    glUseProgram(program);
+    c_glUseProgram(program);
     // Presenting a frame binds the window's framebuffer; the game can queue
     // a flip while a scene is open, so always draw into the scene's surface.
-    glBindFramebuffer(GL_FRAMEBUFFER, target->fbo);
+    c_glBindFramebuffer(GL_FRAMEBUFFER, target->fbo);
 
     // Uniforms: one buffer per stage holding every uniform block, binding 0
     // (vertex) and 1 (fragment). Only the default block is fed by this game.
@@ -1203,7 +1324,7 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
         vinfo.z_offset = ctx->viewport_offset[2];
         vinfo.z_scale = ctx->viewport_scale[2];
         const float w = std::abs(2 * x_scale), h = std::abs(2 * y_scale);
-        glViewport(rs(static_cast<float>(static_cast<GLint>(x_off - std::abs(x_scale)))),
+        c_glViewport(rs(static_cast<float>(static_cast<GLint>(x_off - std::abs(x_scale)))),
             rs(static_cast<float>(static_cast<GLint>(std::min(ymin, ymax)))), rs(w), rs(h));
     } else {
         vinfo.viewport_flip[1] = -1.0f;
@@ -1211,10 +1332,10 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
         vinfo.z_offset = 0.0f;
         vinfo.z_scale = 1.0f;
         const GLsizei h = static_cast<GLsizei>(vinfo.screen_height);
-        glViewport(0, rs(static_cast<float>(static_cast<GLint>(target->height) - h)), rs(vinfo.screen_width),
+        c_glViewport(0, rs(static_cast<float>(static_cast<GLint>(target->height) - h)), rs(vinfo.screen_width),
             rs(static_cast<float>(h)));
     }
-    glDepthRangef(0.0f, 1.0f);
+    c_glDepthRangef(0.0f, 1.0f);
     RenderFragInfo finfo{};
     finfo.res_multiplier = res_scale();
     size_t at = g_uniform_ring.push(&vinfo, sizeof(vinfo), static_cast<size_t>(g_ubo_align));
@@ -1225,46 +1346,46 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     // Region clip.
     switch (ctx->region_clip_mode) {
     case SCE_GXM_REGION_CLIP_ALL:
-        glEnable(GL_SCISSOR_TEST);
-        glScissor(0, 0, 0, 0);
+        c_glEnable(GL_SCISSOR_TEST);
+        c_glScissor(0, 0, 0, 0);
         break;
     case SCE_GXM_REGION_CLIP_OUTSIDE: {
         const GLint sx = static_cast<GLint>(ctx->clip_min[0]);
         const GLint sy = (vinfo.viewport_flip[1] == -1.0f) ? static_cast<GLint>(ctx->clip_min[1])
                                                            : static_cast<GLint>(target->height - ctx->clip_max[1] - 1);
-        glEnable(GL_SCISSOR_TEST);
-        glScissor(rs(static_cast<float>(sx)), rs(static_cast<float>(sy)),
+        c_glEnable(GL_SCISSOR_TEST);
+        c_glScissor(rs(static_cast<float>(sx)), rs(static_cast<float>(sy)),
             rs(static_cast<float>(ctx->clip_max[0] - ctx->clip_min[0] + 1)),
             rs(static_cast<float>(ctx->clip_max[1] - ctx->clip_min[1] + 1)));
         break;
     }
     default:
-        glDisable(GL_SCISSOR_TEST);
+        c_glDisable(GL_SCISSOR_TEST);
         break;
     }
 
     // Culling (the y flip turns GXM's clockwise into GL's back faces).
     switch (ctx->cull_mode) {
     case SCE_GXM_CULL_CCW:
-        glEnable(GL_CULL_FACE);
-        glCullFace(GL_BACK);
+        c_glEnable(GL_CULL_FACE);
+        c_glCullFace(GL_BACK);
         break;
     case SCE_GXM_CULL_CW:
-        glEnable(GL_CULL_FACE);
-        glCullFace(GL_FRONT);
+        c_glEnable(GL_CULL_FACE);
+        c_glCullFace(GL_FRONT);
         break;
     default:
-        glDisable(GL_CULL_FACE);
+        c_glDisable(GL_CULL_FACE);
         break;
     }
 
     // Depth and stencil.
     bool stencil_never = false;
     if (ctx->has_depth && !ctx->depth.disabled()) {
-        glEnable(GL_DEPTH_TEST);
-        glDepthFunc(compare_func(ctx->depth_func >> 22));
-        glDepthMask(ctx->depth_write == SCE_GXM_DEPTH_WRITE_ENABLED ? GL_TRUE : GL_FALSE);
-        glEnable(GL_STENCIL_TEST);
+        c_glEnable(GL_DEPTH_TEST);
+        c_glDepthFunc(compare_func(ctx->depth_func >> 22));
+        c_glDepthMask(ctx->depth_write == SCE_GXM_DEPTH_WRITE_ENABLED ? GL_TRUE : GL_FALSE);
+        c_glEnable(GL_STENCIL_TEST);
         if (ctx->stencil_func == SCE_GXM_STENCIL_FUNC_NEVER) {
             // Games write stencil with func NEVER and a fail op (Dragon's
             // Crown's per-frame stencil reset). The Mali driver skips such
@@ -1272,46 +1393,46 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
             // same result as an ALWAYS test that changes nothing else.
             stencil_never = true;
             const GLenum op = stencil_op(ctx->stencil_fail);
-            glStencilOpSeparate(GL_FRONT_AND_BACK, op, op, op);
-            glStencilFuncSeparate(GL_FRONT_AND_BACK, GL_ALWAYS, ctx->stencil_ref, ctx->stencil_compare_mask);
-            glDepthMask(GL_FALSE);
+            c_glStencilOpSeparate(GL_FRONT_AND_BACK, op, op, op);
+            c_glStencilFuncSeparate(GL_FRONT_AND_BACK, GL_ALWAYS, ctx->stencil_ref, ctx->stencil_compare_mask);
+            c_glDepthMask(GL_FALSE);
         } else {
-            glStencilOpSeparate(GL_FRONT_AND_BACK, stencil_op(ctx->stencil_fail), stencil_op(ctx->depth_fail),
+            c_glStencilOpSeparate(GL_FRONT_AND_BACK, stencil_op(ctx->stencil_fail), stencil_op(ctx->depth_fail),
                 stencil_op(ctx->depth_pass));
-            glStencilFuncSeparate(GL_FRONT_AND_BACK, compare_func(ctx->stencil_func >> 25), ctx->stencil_ref,
+            c_glStencilFuncSeparate(GL_FRONT_AND_BACK, compare_func(ctx->stencil_func >> 25), ctx->stencil_ref,
                 ctx->stencil_compare_mask);
         }
-        glStencilMaskSeparate(GL_FRONT_AND_BACK, ctx->stencil_write_mask);
+        c_glStencilMaskSeparate(GL_FRONT_AND_BACK, ctx->stencil_write_mask);
     } else {
-        glDisable(GL_DEPTH_TEST);
-        glDisable(GL_STENCIL_TEST);
+        c_glDisable(GL_DEPTH_TEST);
+        c_glDisable(GL_STENCIL_TEST);
     }
 
     // Blending and colour mask come from the fragment program.
     if (fp.has_blend) {
         const SceGxmBlendInfo &b = fp.blend;
-        glColorMask((b.colorMask & SCE_GXM_COLOR_MASK_R) != 0, (b.colorMask & SCE_GXM_COLOR_MASK_G) != 0,
+        c_glColorMask((b.colorMask & SCE_GXM_COLOR_MASK_R) != 0, (b.colorMask & SCE_GXM_COLOR_MASK_G) != 0,
             (b.colorMask & SCE_GXM_COLOR_MASK_B) != 0, (b.colorMask & SCE_GXM_COLOR_MASK_A) != 0);
         if (b.colorFunc != SCE_GXM_BLEND_FUNC_NONE || b.alphaFunc != SCE_GXM_BLEND_FUNC_NONE) {
-            glEnable(GL_BLEND);
-            glBlendEquationSeparate(blend_func(b.colorFunc), blend_func(b.alphaFunc));
-            glBlendFuncSeparate(blend_factor(b.colorSrc), blend_factor(b.colorDst), blend_factor(b.alphaSrc),
+            c_glEnable(GL_BLEND);
+            c_glBlendEquationSeparate(blend_func(b.colorFunc), blend_func(b.alphaFunc));
+            c_glBlendFuncSeparate(blend_factor(b.colorSrc), blend_factor(b.colorDst), blend_factor(b.alphaSrc),
                 blend_factor(b.alphaDst));
         } else {
-            glDisable(GL_BLEND);
+            c_glDisable(GL_BLEND);
         }
     } else {
-        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-        glDisable(GL_BLEND);
+        c_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        c_glDisable(GL_BLEND);
     }
     if (fp.fetch_blend) {
-        glEnable(GL_BLEND);
-        glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
-        glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        c_glEnable(GL_BLEND);
+        c_glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+        c_glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     }
 
     if (stencil_never)
-        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+        c_glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
 
     // Textures: fragment units 0-15, vertex units 16-31.
     {
@@ -2039,6 +2160,7 @@ static int hle_sceGxmBeginScene(Context *ctx, uint32_t flags, const RenderTarget
         const uint32_t key = depth ? (depth->depth_data | 1) : 1;
         ctx->target = get_surface(key, rt->width, rt->height, rt->width, SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR);
     }
+    gl_cache_reset(); // get_surface and the clears below change state
     glBindFramebuffer(GL_FRAMEBUFFER, ctx->target->fbo);
     g_scene_draws = 0;
     // DCRT_CLEAR_COLOR=1 (debugging): start every scene from a cleared
@@ -2059,6 +2181,7 @@ static int hle_sceGxmBeginScene(Context *ctx, uint32_t flags, const RenderTarget
         glClearStencil(depth ? depth->stencil() : 0);
         glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
     }
+    gl_cache_reset();
     GXM_TRACE("begin scene %#x %ux%u\n", color ? color->data : 0, rt->width, rt->height);
     return 0;
 }
@@ -2264,6 +2387,7 @@ int gxm_present_surface(const void *base, uint32_t width, uint32_t height) {
                 GXM_LOG("wrote %s (surface %#x, format %#x)\n", name, s.address, s.format);
             }
             video_gl_release();
+            gl_cache_reset();
         }
     }
     if (g_kmsg_fd != -1 && !video_gl_acquire()) {
@@ -2273,6 +2397,7 @@ int gxm_present_surface(const void *base, uint32_t width, uint32_t height) {
         video_gl_release();
     }
     video_present_texture(it->second.texture, std::min(width, it->second.width), std::min(height, it->second.height));
+    gl_cache_reset();
     if (g_kmsg_fd != -1 && !video_gl_acquire()) {
         glFinish();
         char where[64];
