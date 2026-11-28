@@ -193,7 +193,7 @@ struct FragmentProgram {
     UniformLayout uniforms;
     gxp::TextureInfo textures_used;
     std::unordered_map<uint64_t, GLuint> shaders; // by colour/texture formats
-    int fetch_blend = 0; // blends in the shader, done by GL: 1 two-pass, 2 alpha, 3 additive
+    int fetch_blend = 0; // blends in the shader, done by GL: 1 two-pass, 2 alpha, 3 additive, 4 subtractive
 };
 
 // ---- context ---------------------------------------------------------------
@@ -851,7 +851,9 @@ std::string ext_fetch_to_arm(std::string src, uint32_t guid) {
 //   alpha = (1 - a) * dst.a + a * a.
 // Those are exactly GL's SRC_ALPHA, ONE_MINUS_SRC_ALPHA (or ONE) blending
 // with SRC_ALPHA, ONE_MINUS_SRC_ALPHA for alpha, so the shader just outputs
-// the source and runs once. Returns 2 (alpha), 3 (additive) or 0.
+// the source and runs once. A third, subtractive form (dst - a * src) is
+// GL's reverse subtract with the same factors as additive.
+// Returns 2 (alpha), 3 (additive), 4 (subtractive) or 0.
 int simple_blend(std::string &src) {
     const size_t pp = src.find("void primary_program()");
     if (pp == std::string::npos)
@@ -871,13 +873,19 @@ int simple_blend(std::string &src) {
         return 0;
     const std::string a = m[1].str();
     const bool src_term = rest.find("+ (vec3(" + a + ") * (vec3(uvec3(") != std::string::npos;
-    const bool alpha_ok = rest.find("((1.0 - " + a + ") * (float(unpack4xU8(outs[0].x).w) / 255.0)) + (" + a + " * " + a
-        + ")") != std::string::npos;
+    const std::string alpha_dst = "((1.0 - " + a + ") * (float(unpack4xU8(outs[0].x).w) / 255.0)) ";
+    const bool alpha_ok = rest.find(alpha_dst + "+ (" + a + " * " + a + ")") != std::string::npos;
+    // Subtractive: rgb = dst - a * src, alpha = (1 - a) * dst.a - a * a.
+    const bool sub_term = rest.find("- (vec3(" + a + ") * (vec3(uvec3(") != std::string::npos;
+    const bool sub_alpha = rest.find(alpha_dst + "- (" + a + " * " + a + ")") != std::string::npos;
+    const bool dst_one = rest.find("vec3(1.0) - vec3(0.0)") != std::string::npos;
     int mode = 0;
     if (src_term && alpha_ok && rest.find("((vec3(1.0) - vec3(" + a + ")) * (vec3(uvec3(") != std::string::npos)
         mode = 2;
-    else if (src_term && alpha_ok && rest.find("vec3(1.0) - vec3(0.0)") != std::string::npos)
+    else if (src_term && alpha_ok && dst_one)
         mode = 3;
+    else if (sub_term && sub_alpha && dst_one)
+        mode = 4;
     if (!mode)
         return 0;
     // Only the blend itself: 11 statements for alpha, 12 for additive.
@@ -910,7 +918,7 @@ std::string ext_fetch_to_blend(std::string src, uint32_t guid, int &rewritten) {
             static int logged_simple;
             if (logged_simple++ < 8)
                 GXM_LOG("frag_%08x: in-shader %s blend turned into GL blending\n", guid,
-                    simple == 2 ? "alpha" : "additive");
+                    simple == 2 ? "alpha" : simple == 3 ? "additive" : "subtractive");
             return src;
         }
     }
@@ -1826,10 +1834,13 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     }
     if (fp.fetch_blend) {
         c_glEnable(GL_BLEND);
-        c_glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+        if (fp.fetch_blend == 4)
+            c_glBlendEquationSeparate(GL_FUNC_REVERSE_SUBTRACT, GL_FUNC_REVERSE_SUBTRACT);
+        else
+            c_glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
         if (fp.fetch_blend == 2)
             c_glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        else if (fp.fetch_blend == 3)
+        else if (fp.fetch_blend == 3 || fp.fetch_blend == 4)
             c_glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         else
             c_glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
