@@ -144,6 +144,22 @@ void dc_dump_recent_calls(void)
     unsigned start = end > RECENT_CALLS ? end - RECENT_CALLS : 0;
     char buf[256];
     /* The crashing thread's last 60 calls, then the last 8 of any thread. */
+    if (getenv("DCRT_RECENT_ALL")) {
+        unsigned from_all = end > 200 ? end - 200 : 0;
+        if (from_all < start)
+            from_all = start;
+        for (unsigned k = from_all; k < end; k++) {
+            const ImportInfo *ia = &g_imports[g_recent[k % RECENT_CALLS].index];
+            int m = snprintf(buf, sizeof(buf), "[dcrt] all call %u: %s::%s r0=%#x r1=%#x r2=%#x r3=%#x lr=%#x tid %u\n",
+                             k, ia->library, ia->name ? ia->name : "?", g_recent[k % RECENT_CALLS].r[0],
+                             g_recent[k % RECENT_CALLS].r[1], g_recent[k % RECENT_CALLS].r[2],
+                             g_recent[k % RECENT_CALLS].r[3], g_recent[k % RECENT_CALLS].lr,
+                             g_recent[k % RECENT_CALLS].tid);
+            if (m > 0)
+                (void)!write(2, buf, (size_t)m);
+        }
+        return;
+    }
     const uint32_t me = (uint32_t)syscall(SYS_gettid);
     unsigned mine = 0, from = start;
     for (unsigned k = end; k-- > start;)
