@@ -26,6 +26,13 @@ GAMEDIR=/$directory/ports/dragonscrown
 
 cd "$GAMEDIR"
 
+# log.txt is the file to attach to a bug report: this header, everything
+# dcrt prints (build, system, GPU, errors) and its fps/RAM summary at exit.
+echo "=== Dragon's Crown port log, $(date '+%Y-%m-%d %H:%M:%S') ==="
+echo "device: ${DEVICE_NAME:-?} ($(tr -d '\0' < /proc/device-tree/model 2>/dev/null)), CFW: ${CFW_NAME:-?} ${CFW_VERSION:-}"
+echo "screen: ${DISPLAY_WIDTH:-?}x${DISPLAY_HEIGHT:-?}, settings: $(grep -v '^#' "$GAMEDIR/settings.txt" 2>/dev/null | tr '\n' ' ')"
+free -m 2>/dev/null | sed -n '1,3p'
+
 $ESUDO chmod +x "$GAMEDIR/dcrt"
 
 export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
@@ -45,6 +52,11 @@ fi
 $GPTOKEYB "dcrt" &
 pm_platform_helper "$GAMEDIR/dcrt"
 
-./dcrt --run gamedata/eboot.bin
+if [ ! -f gamedata/eboot.bin ]; then
+  echo "ERROR: gamedata/eboot.bin not found. Copy your decrypted Dragon's Crown files into $GAMEDIR/gamedata (see README.md)."
+else
+  ./dcrt --run gamedata/eboot.bin
+  echo "=== dcrt exited with code $? ==="
+fi
 
 pm_finish

@@ -326,6 +326,7 @@ uint32_t kmsg_check(const char *where) {
     return n;
 }
 extern "C" void gxm_kmsg_check(const char *where) { kmsg_check(where); }
+extern "C" void dcrt_perf_summary(const char *why);
 // From main.c; absent in the desktop renderer test.
 extern "C" __attribute__((weak)) void dc_reinstall_fault_handlers(const char *when);
 std::vector<struct Context *> g_contexts;
@@ -3423,6 +3424,163 @@ static void hle_sceGxmSetViewportEnable(Context *ctx, uint32_t mode) {
 // Polygon modes and line width have no GLES equivalent that matters here.
 static void hle_ignore_state(Context *, uint32_t) {}
 
+// ---- always-on performance recorder ---------------------------------------
+// Cheap enough to leave on: one clock read per frame, two small /proc reads
+// a second. Prints a line a minute and a summary at exit
+// (dcrt_perf_summary), also written to perf.txt in the working directory.
+// DCRT_PERF=0 turns it off.
+namespace perf {
+namespace {
+using clk = std::chrono::steady_clock;
+const bool on = !std::getenv("DCRT_PERF") || env_flag("DCRT_PERF");
+std::mutex mu;
+bool started;
+clk::time_point t0, last, win_t0, min_t0;
+uint64_t frames;
+double sum_ms, max_ms;
+uint32_t hist[256]; // frame time, 1 ms buckets
+uint32_t over50, over100;
+uint32_t win_frames;
+std::vector<uint16_t> win_fps10; // fps x10 of each full 1 s window
+uint64_t prep_ns, present_ns, last_prep, last_present;
+// this minute
+uint32_t m_frames, m_idx;
+double m_ms, m_max, m_minwin = 1e9;
+uint64_t m_prep, m_present;
+long rss_kb, hwm_kb, avail_kb, avail_min_kb = -1, total_kb;
+
+long proc_kb(const char *file, const char *key) {
+    FILE *f = std::fopen(file, "r");
+    if (!f)
+        return -1;
+    char line[256];
+    long v = -1;
+    const size_t n = std::strlen(key);
+    while (std::fgets(line, sizeof line, f))
+        if (!std::strncmp(line, key, n)) {
+            v = std::atol(line + n);
+            break;
+        }
+    std::fclose(f);
+    return v;
+}
+void sample_ram() {
+    rss_kb = proc_kb("/proc/self/status", "VmRSS:");
+    hwm_kb = std::max(hwm_kb, proc_kb("/proc/self/status", "VmHWM:"));
+    avail_kb = proc_kb("/proc/meminfo", "MemAvailable:");
+    if (total_kb <= 0)
+        total_kb = proc_kb("/proc/meminfo", "MemTotal:");
+    if (avail_kb >= 0 && (avail_min_kb < 0 || avail_kb < avail_min_kb))
+        avail_min_kb = avail_kb;
+}
+
+// After each frame's display entry. prep/present: the running totals of the
+// draw-prep and present profile slots (reset by the TRACE_GXM report).
+void frame(uint64_t prep, uint64_t present) {
+    if (!on)
+        return;
+    std::lock_guard<std::mutex> lk(mu);
+    const auto now = clk::now();
+    const uint64_t dp = prep >= last_prep ? prep - last_prep : prep;
+    const uint64_t dq = present >= last_present ? present - last_present : present;
+    last_prep = prep;
+    last_present = present;
+    if (!started) {
+        started = true;
+        t0 = last = win_t0 = min_t0 = now;
+        sample_ram();
+        return;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(now - last).count();
+    last = now;
+    frames++;
+    sum_ms += ms;
+    max_ms = std::max(max_ms, ms);
+    hist[std::min<int>(255, static_cast<int>(ms))]++;
+    over50 += ms > 50;
+    over100 += ms > 100;
+    prep_ns += dp;
+    present_ns += dq;
+    m_frames++;
+    m_ms += ms;
+    m_max = std::max(m_max, ms);
+    m_prep += dp;
+    m_present += dq;
+    win_frames++;
+    const double win_s = std::chrono::duration<double>(now - win_t0).count();
+    if (win_s >= 1.0) {
+        const double fps = win_frames / win_s;
+        win_fps10.push_back(static_cast<uint16_t>(std::min(6000.0, fps * 10 + 0.5)));
+        m_minwin = std::min(m_minwin, fps);
+        win_frames = 0;
+        win_t0 = now;
+        sample_ram();
+    }
+    if (std::chrono::duration<double>(now - min_t0).count() >= 60.0 && m_frames) {
+        const double f = 1e-6 / m_frames, avg = m_ms / m_frames;
+        const double prep_ms = m_prep * f, pres_ms = m_present * f;
+        std::fprintf(stderr,
+            "[dcrt] perf minute %u: avg %.1f fps, slowest second %.1f fps, worst frame %.0f ms;"
+            " per frame game %.1f + draw prep %.1f + present/GPU wait %.1f ms; RSS %ld MB, available %ld MB\n",
+            ++m_idx, 1000.0 / avg, m_minwin, m_max, std::max(0.0, avg - prep_ms - pres_ms), prep_ms, pres_ms,
+            rss_kb / 1024, avail_kb / 1024);
+        m_frames = 0;
+        m_ms = m_max = 0;
+        m_minwin = 1e9;
+        m_prep = m_present = 0;
+        min_t0 = now;
+    }
+}
+
+void summary(const char *why) {
+    if (!on)
+        return;
+    std::unique_lock<std::mutex> lk(mu, std::try_to_lock); // may be called mid-frame from another thread
+    static bool done;
+    if (done)
+        return;
+    done = true;
+    sample_ram();
+    char out[1536];
+    int n = 0;
+    auto add = [&](const char *fmt, auto... a) {
+        if (n < static_cast<int>(sizeof out))
+            n += std::snprintf(out + n, sizeof out - n, fmt, a...);
+    };
+    const double secs = started ? std::chrono::duration<double>(last - t0).count() : 0;
+    add("[dcrt] perf summary (%s): %.0f s, %llu frames\n", why, secs, static_cast<unsigned long long>(frames));
+    if (frames) {
+        std::vector<uint16_t> w = win_fps10;
+        std::sort(w.begin(), w.end());
+        auto wp = [&](double p) { return w.empty() ? 0.0 : w[std::min(w.size() - 1, size_t(p * w.size()))] / 10.0; };
+        add("[dcrt] perf fps: avg %.1f; 1 s windows: slowest %.1f, 5%% low %.1f, median %.1f, best %.1f\n",
+            frames / std::max(secs, 1e-3), wp(0), wp(0.05), wp(0.5), w.empty() ? 0.0 : w.back() / 10.0);
+        auto pct = [&](double p) {
+            uint64_t need = static_cast<uint64_t>(p * frames), c = 0;
+            for (int i = 0; i < 256; i++)
+                if ((c += hist[i]) > need)
+                    return i + 1;
+            return 256;
+        };
+        const double avg = sum_ms / frames, f = 1e-6 / frames;
+        add("[dcrt] perf frame time: avg %.1f ms, 99%% under %d ms, worst %.0f ms; over 50 ms: %u, over 100 ms: %u\n",
+            avg, pct(0.99), max_ms, over50, over100);
+        add("[dcrt] perf per frame: game %.1f + draw prep %.1f + present/GPU wait %.1f ms\n",
+            std::max(0.0, avg - prep_ns * f - present_ns * f), prep_ns * f, present_ns * f);
+    }
+    add("[dcrt] perf RAM: peak RSS %ld MB, lowest available %ld MB, total %ld MB\n", hwm_kb / 1024,
+        avail_min_kb / 1024, total_kb / 1024);
+    std::fputs(out, stderr);
+    if (FILE *p = std::fopen("perf.txt", "w")) {
+        std::fputs(out, p);
+        std::fclose(p);
+    }
+}
+} // namespace
+} // namespace perf
+
+void dcrt_perf_summary(const char *why) { perf::summary(why); }
+
 // ---- display ---------------------------------------------------------------
 
 // The swap callback runs on the display queue thread on the Vita once the
@@ -3448,6 +3606,7 @@ static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, co
     g_index_ring.frame_done(g_frame);
     g_uniform_ring.frame_done(g_frame);
     g_frame++;
+    perf::frame(g_prof[PROF_DRAW] + g_prof[PROF_END_SCENE], g_prof[PROF_PRESENT]);
     if (g_trace && (g_frame <= 3 || g_frame % 60 == 0)) {
         static auto last = std::chrono::steady_clock::now();
         auto now = std::chrono::steady_clock::now();
@@ -3511,6 +3670,7 @@ static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, co
                 g_prof[PROF_F_DRAW] * f, g_prof[PROF_U_PACK] * f, g_prof[PROF_U_DRAW] * f, g_prof[PROF_KEY] * f);
         }
         std::memset(g_prof, 0, sizeof g_prof);
+        perf::last_prep = perf::last_present = 0;
         g_scenes = g_draws = 0;
     }
     if (g_display_cb)

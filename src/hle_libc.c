@@ -64,9 +64,12 @@ static void hle_abort(void)
     abort();
 }
 
+void dcrt_perf_summary(const char *why);
+
 static void hle_exit(int code)
 {
     fprintf(stderr, "[dcrt] game called exit(%d)\n", code);
+    dcrt_perf_summary("game exit");
     exit(code);
 }
 

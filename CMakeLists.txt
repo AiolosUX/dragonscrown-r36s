@@ -27,6 +27,14 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|armv7.*|armhf)$")
                      src/hle_ngs.c src/hle_ult.c src/hle_audio.c src/hle_pvf.c src/hle_net.c src/osk.c src/video.c
                      src/thunk.S)
   target_compile_options(dcrt PRIVATE -marm)
+  # The build's git commit, printed at startup for bug reports.
+  execute_process(COMMAND git describe --always --dirty --abbrev=7
+                  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} OUTPUT_VARIABLE DCRT_GIT
+                  OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+  if(NOT DCRT_GIT)
+    set(DCRT_GIT unknown)
+  endif()
+  set_source_files_properties(src/main.c PROPERTIES COMPILE_DEFINITIONS "DCRT_VERSION=\"${DCRT_GIT}\"")
   # LibAtrac9 (MIT, Alex Barney) decodes the game's ATRAC9 sound.
   file(GLOB LIBATRAC9_SOURCES third_party/libatrac9/*.c)
   add_library(atrac9 STATIC ${LIBATRAC9_SOURCES})

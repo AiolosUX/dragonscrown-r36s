@@ -6,6 +6,7 @@
  * real implementations replace the stubs.
  */
 #define _GNU_SOURCE
+#include <sys/utsname.h>
 #include <dlfcn.h>
 #include <sys/syscall.h>
 #include <fcntl.h>
@@ -19,6 +20,8 @@
 #include "hle.h"
 #include "loader.h"
 #include "vita_elf.h"
+
+void dcrt_perf_summary(const char *why);
 
 static int g_crash_dump;
 
@@ -201,6 +204,7 @@ static void on_fault(int sig, siginfo_t *si, void *ctx)
         if (mc->arm_sp)
             dump_mem("stack", mc->arm_sp & ~15ul, 0x100);
     }
+    dcrt_perf_summary("crash");
     _exit(128 + sig);
 }
 
@@ -228,6 +232,9 @@ static void on_quit_signal(int sig)
 {
     static const char msg[] = "[dcrt] quit signal\n";
     (void)!write(2, msg, sizeof(msg) - 1);
+    /* Not async-signal-safe, but the process ends right after; a summary
+     * is worth the small risk. */
+    dcrt_perf_summary(sig == SIGTERM ? "SIGTERM" : "SIGINT");
     _exit(sig == SIGTERM ? 0 : 128 + sig);
 }
 
@@ -261,9 +268,44 @@ void dc_reinstall_fault_handlers(const char *when)
     signal(SIGINT, on_quit_signal);
 }
 
+#ifndef DCRT_VERSION
+#define DCRT_VERSION "unknown"
+#endif
+
+/* One block at startup with what a bug report needs. */
+static void print_system_info(void)
+{
+    char model[128] = "?";
+    FILE *f = fopen("/proc/device-tree/model", "r");
+    if (f) {
+        size_t n = fread(model, 1, sizeof(model) - 1, f);
+        model[n] = 0;
+        fclose(f);
+    }
+    struct utsname u;
+    if (uname(&u))
+        memset(&u, 0, sizeof(u));
+    long total = -1, avail = -1;
+    f = fopen("/proc/meminfo", "r");
+    if (f) {
+        char line[128];
+        while (fgets(line, sizeof(line), f)) {
+            if (!strncmp(line, "MemTotal:", 9))
+                total = atol(line + 9);
+            else if (!strncmp(line, "MemAvailable:", 13))
+                avail = atol(line + 13);
+        }
+        fclose(f);
+    }
+    fprintf(stderr, "[dcrt] build %s\n", DCRT_VERSION);
+    fprintf(stderr, "[dcrt] system: %s; kernel %s %s; %ld CPUs; RAM %ld MB, %ld MB available\n", model,
+            u.release, u.machine, sysconf(_SC_NPROCESSORS_ONLN), total / 1024, avail / 1024);
+}
+
 int main(int argc, char **argv)
 {
     install_fault_handlers();
+    print_system_info();
     int run = 0;
     const char *path = NULL;
     for (int i = 1; i < argc; i++) {

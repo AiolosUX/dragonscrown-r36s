@@ -332,6 +332,14 @@ void video_gl_release(void)
 #define B_CROSS 0x4000
 #define B_SQUARE 0x8000
 
+/* The performance recorder's exit summary (src/gxm/gxm.cpp). */
+void dcrt_perf_summary(const char *why) __attribute__((weak));
+static void perf_summary(const char *why)
+{
+    if (dcrt_perf_summary)
+        dcrt_perf_summary(why);
+}
+
 static uint8_t axis8(Sint16 v) { return (uint8_t)((v + 32768) >> 8); }
 
 /* Must run with g_lock held. */
@@ -344,6 +352,7 @@ static void pump(void)
              * threads (audio, render) were still going, which hung or
              * crashed at shutdown. */
             fprintf(stderr, "[dcrt] video: quit requested\n");
+            perf_summary("window closed");
             fflush(NULL);
             _exit(0);
         }
@@ -392,6 +401,7 @@ static void pump(void)
      * still run. */
     if ((b & (B_SELECT | B_START)) == (B_SELECT | B_START) && getenv("DCRT_NO_QUIT_COMBO") == NULL) {
         fprintf(stderr, "[dcrt] Select+Start: quitting\n");
+        perf_summary("Select+Start");
         fflush(NULL);
         _exit(0);
     }
