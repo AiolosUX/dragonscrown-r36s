@@ -1466,6 +1466,14 @@ void bind_vertex_attributes(const VertexProgram &vp, const bool *has_stream, con
 // DCRT_BATCH=0 turns it off.
 const bool g_batch_on = !std::getenv("DCRT_BATCH") || env_flag("DCRT_BATCH");
 uint32_t g_batched_draws, g_batch_flushes; // since the last stats line
+// Why draws did not join the open batch (TRACE_GXM stats).
+enum { BRK_UNBATCHABLE, BRK_NONE_OPEN, BRK_VP, BRK_FULL, BRK_TARGET, BRK_FP, BRK_STATE, BRK_SURF, BRK_PRIM,
+    BRK_TEX, BRK_FUNI, BRK_STREAMS, BRK_N };
+const char *const g_brk_names[BRK_N] = {"unbatchable", "first", "vertex program", "full", "target",
+    "fragment program", "state", "surfaces", "primitive", "textures", "fragment uniforms", "streams"};
+uint32_t g_brk[BRK_N];
+size_t g_key_seg[16]; // segment ends of the last batch_key
+std::unordered_map<uint64_t, uint32_t> g_brk_pairs; // (reason<<56 | vp<<28 | fp) -> count
 
 struct Batch {
     bool open = false;
@@ -1545,21 +1553,28 @@ void batch_key(const Context *ctx, const FragmentProgram &fp, SceGxmPrimitiveTyp
         key.insert(key.end(), b, b + n);
     };
     add(&ctx->target, sizeof ctx->target);
+    g_key_seg[0] = key.size(); // BRK_TARGET
     add(&ctx->vertex_program, sizeof ctx->vertex_program);
     add(&ctx->fragment_program, sizeof ctx->fragment_program);
+    g_key_seg[1] = key.size(); // BRK_FP
     add(&ctx->cull_mode, static_cast<size_t>(reinterpret_cast<const uint8_t *>(&ctx->in_scene)
         - reinterpret_cast<const uint8_t *>(&ctx->cull_mode)));
+    g_key_seg[2] = key.size(); // BRK_STATE
     add(&ctx->has_color, sizeof ctx->has_color);
     add(&ctx->color, sizeof ctx->color);
     add(&ctx->has_depth, sizeof ctx->has_depth);
     add(&ctx->depth, sizeof ctx->depth);
+    g_key_seg[3] = key.size(); // BRK_SURF
     add(&prim, sizeof prim);
+    g_key_seg[4] = key.size(); // BRK_PRIM
     for (int i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; i++)
         if (fp.textures_used[i])
             add(&ctx->textures[i], sizeof ctx->textures[i]);
+    g_key_seg[5] = key.size(); // BRK_TEX
     const uint32_t def = SCE_GXM_DEFAULT_UNIFORM_BUFFER_CONTAINER_INDEX;
     if (ctx->fragment_default && fp.uniforms.offsets[def] != static_cast<uint32_t>(-1))
         add(ctx->fragment_default, std::min<size_t>(fp.uniforms.sizes[def] * 4, UNIFORM_BYTES));
+    g_key_seg[6] = key.size(); // BRK_FUNI
     uint32_t mask = 0;
     for (size_t i = 0; i < SCE_GXM_MAX_VERTEX_STREAMS; i++)
         if (ctx->stream_data[i])
@@ -1700,6 +1715,32 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
             g_draws++;
             return 0;
         }
+        if (g_trace) {
+            int r = BRK_NONE_OPEN;
+            if (b.open && b.vp != &vp)
+                r = BRK_VP;
+            else if (b.open && (b.draws >= b.max_draws || b.vertices + index_count >= (1u << 20)))
+                r = BRK_FULL;
+            else if (b.open) {
+                r = BRK_STREAMS;
+                size_t from = 0;
+                for (int k = 0; k < 7; k++) {
+                    const size_t to = g_key_seg[k];
+                    if (to > b.key.size() || std::memcmp(key.data() + from, b.key.data() + from, to - from)) {
+                        r = BRK_TARGET + k;
+                        break;
+                    }
+                    from = to;
+                }
+            }
+            g_brk[r]++;
+            g_brk_pairs[(uint64_t(r) << 56) | (uint64_t(vp.program->binary_guid & 0xfffffff) << 28)
+                | (fp.program->binary_guid & 0xfffffff)]++;
+        }
+    } else if (g_trace) {
+        g_brk[BRK_UNBATCHABLE]++;
+        g_brk_pairs[(uint64_t(BRK_UNBATCHABLE) << 56) | (uint64_t(vp.program->binary_guid & 0xfffffff) << 28)
+            | (fp.program->binary_guid & 0xfffffff)]++;
     }
     batch_flush();
     auto pt_mark = std::chrono::steady_clock::now();
@@ -2845,6 +2886,30 @@ static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, co
                 GXM_LOG("frame %u batching: %.0f draws a frame merged into %.0f GL draws\n", g_frame,
                     g_batched_draws / 60.0, g_batch_flushes / 60.0);
             g_batched_draws = g_batch_flushes = 0;
+            {
+                std::string br;
+                for (int k = 0; k < BRK_N; k++)
+                    if (g_brk[k])
+                        br += std::string(br.empty() ? "" : ", ") + g_brk_names[k] + " " + std::to_string(g_brk[k] / 60);
+                if (!br.empty())
+                    GXM_LOG("frame %u batch breaks a frame: %s\n", g_frame, br.c_str());
+                std::memset(g_brk, 0, sizeof g_brk);
+                std::vector<std::pair<uint32_t, uint64_t>> top;
+                for (auto &e : g_brk_pairs)
+                    top.emplace_back(e.second, e.first);
+                std::sort(top.begin(), top.end(), [](auto &a, auto &c) { return a.first > c.first; });
+                std::string tl;
+                for (size_t k = 0; k < top.size() && k < 6; k++) {
+                    char t[96];
+                    std::snprintf(t, sizeof t, "%s%s vp %07x fp %07x: %u", k ? "; " : "",
+                        g_brk_names[top[k].second >> 56], unsigned(top[k].second >> 28) & 0xfffffff,
+                        unsigned(top[k].second) & 0xfffffff, top[k].first / 60);
+                    tl += t;
+                }
+                if (!tl.empty())
+                    GXM_LOG("frame %u top breaks a frame: %s\n", g_frame, tl.c_str());
+                g_brk_pairs.clear();
+            }
             GXM_LOG("frame %u time: %.1f ms/frame = draws %.1f (textures %.1f: hash %.1f, upload %.1f; shaders %.1f;"
                     " upload+glDrawElements %.1f; program %.1f, uniforms+depth state %.1f, blend+textures %.1f,"
                     " vertex streams %.1f; batch adds %.1f) + end scene %.1f + present %.1f + game %.1f\n",
