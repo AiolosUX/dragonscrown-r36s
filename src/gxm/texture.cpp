@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 #include <gxm/functions.h>
@@ -21,6 +22,9 @@ using namespace dcgl;
 using namespace renderer::texture;
 
 namespace dcgxm {
+
+bool g_s3tc;
+double g_upload_cpu_ms, g_upload_gl_ms;
 
 static void warn_once(SceGxmTextureBaseFormat fmt, const char *what) {
     static uint64_t seen;
@@ -178,6 +182,28 @@ static void unorm16_to_half(std::vector<uint8_t> &dst, const void *src, size_t c
 // texel and copies it with a variable-size memcpy, which made new character
 // art take tens of milliseconds to upload on the O30S. Same layout, with
 // per-column and per-row index tables and fixed-size copies.
+// A growable buffer that, unlike std::vector, doesn't zero what it adds:
+// the decoders overwrite all of it, and zeroing a 16 MB picture cost time.
+struct Scratch {
+    std::unique_ptr<uint8_t[]> p;
+    size_t n = 0;
+    void resize(size_t m) {
+        if (m > n) {
+            p.reset(new uint8_t[m]);
+            n = m;
+        }
+    }
+    uint8_t *data() { return p.get(); }
+    // Large buffers go back to the system after each upload (memory is
+    // tight on 1 GB devices).
+    void trim() {
+        if (n > (4u << 20)) {
+            p.reset();
+            n = 0;
+        }
+    }
+};
+
 template <typename T>
 static void unswizzle_rows(T *dst, const T *src, uint32_t width, uint32_t height, const std::vector<uint32_t> &tx,
     const std::vector<uint32_t> &ty) {
@@ -295,13 +321,23 @@ bool upload_texture(const SceGxmTexture &gxm_texture) {
     const uint32_t org_layout_width = layout_width, org_layout_height = layout_height;
     const uint32_t *palette = reinterpret_cast<const uint32_t *>(static_cast<uintptr_t>(gxm_texture.palette_addr) << 6);
 
-    std::vector<uint8_t> decoded, lineared, converted;
+    static Scratch decoded, lineared;
+    std::vector<uint8_t> converted;
+    using clock = std::chrono::steady_clock;
+    g_upload_cpu_ms = g_upload_gl_ms = 0;
+    struct TrimAtExit {
+        ~TrimAtExit() {
+            decoded.trim();
+            lineared.trim();
+        }
+    } trim_at_exit;
     uint32_t mip_index = 0, face = 0, total_source_so_far = 0;
 
     glTexParameteri(target, GL_TEXTURE_BASE_LEVEL, 0);
     glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, total_mip ? total_mip - 1 : 0);
 
     while (face < face_total_count && org_width > 0 && org_height > 0) {
+        const auto cpu_t0 = clock::now();
         const void *pixels = texture_data;
         SceGxmTextureBaseFormat upload_format = base_format;
         uint32_t bpp = src_bpp;
@@ -391,6 +427,23 @@ bool upload_texture(const SceGxmTexture &gxm_texture) {
             pixels = lineared.data();
         }
 
+        // S3TC straight to the driver when it can sample it.
+        GLenum s3tc = 0;
+        if (g_s3tc && is_swizzled && pixels_per_stride == align(width, 4u) && memory_height >= height) {
+            if (base_format == SCE_GXM_TEXTURE_BASE_FORMAT_UBC1) s3tc = 0x83F1; // RGBA_S3TC_DXT1
+            if (base_format == SCE_GXM_TEXTURE_BASE_FORMAT_UBC2) s3tc = 0x83F2; // DXT3
+            if (base_format == SCE_GXM_TEXTURE_BASE_FORMAT_UBC3) s3tc = 0x83F3; // DXT5
+        }
+        if (s3tc) {
+            const uint32_t bs = base_format == SCE_GXM_TEXTURE_BASE_FORMAT_UBC1 ? 8 : 16;
+            const size_t bytes = size_t((width + 3) / 4) * ((height + 3) / 4) * bs;
+            const GLenum upload_target = (target == GL_TEXTURE_CUBE_MAP) ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : GL_TEXTURE_2D;
+            const auto gl_t0 = clock::now();
+            g_upload_cpu_ms += std::chrono::duration<double, std::milli>(gl_t0 - cpu_t0).count();
+            glCompressedTexImage2D(upload_target, static_cast<GLint>(mip_index), s3tc, static_cast<GLsizei>(std::max(width, 1u)),
+                static_cast<GLsizei>(std::max(height, 1u)), 0, static_cast<GLsizei>(bytes), pixels);
+            g_upload_gl_ms += std::chrono::duration<double, std::milli>(clock::now() - gl_t0).count();
+        } else {
         if (gxm::is_bcn_format(base_format)) {
             const int num_comp = gxm::get_num_components(base_format);
             decoded.resize(size_t(pixels_per_stride) * memory_height * num_comp);
@@ -416,6 +469,8 @@ bool upload_texture(const SceGxmTexture &gxm_texture) {
         }
 
         const GLenum upload_target = (target == GL_TEXTURE_CUBE_MAP) ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + face : GL_TEXTURE_2D;
+        const auto gl_t0 = clock::now();
+        g_upload_cpu_ms += std::chrono::duration<double, std::milli>(gl_t0 - cpu_t0).count();
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(pixels_per_stride));
         glTexImage2D(upload_target, static_cast<GLint>(mip_index), static_cast<GLint>(glf.internal),
@@ -423,6 +478,8 @@ bool upload_texture(const SceGxmTexture &gxm_texture) {
             glf.format, glf.type, upload_pixels);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        g_upload_gl_ms += std::chrono::duration<double, std::milli>(clock::now() - gl_t0).count();
+        }
 
         const uint32_t nb_pixels = align(layout_width, align_width) * align(layout_height, align_height);
         const uint32_t mip_size = (nb_pixels >> block_shift) * block_size;

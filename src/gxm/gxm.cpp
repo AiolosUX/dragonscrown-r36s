@@ -790,8 +790,8 @@ void bind_texture(GLuint unit, const SceGxmTexture &t, const Surface *current_ta
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             static int slow_logged;
             if (g_trace && ms >= 4.0 && slow_logged++ < 200)
-                GXM_LOG("slow texture upload %.1f ms: %ux%u base format %#x type %#x mips %u (frame %u)\n", ms,
-                    gxm::get_width(t), gxm::get_height(t), static_cast<unsigned>(gxm::get_base_format(format)),
+                GXM_LOG("slow texture upload %.1f ms (cpu %.1f, gl %.1f): %ux%u base format %#x type %#x mips %u (frame %u)\n",
+                    ms, dcgxm::g_upload_cpu_ms, dcgxm::g_upload_gl_ms, gxm::get_width(t), gxm::get_height(t), static_cast<unsigned>(gxm::get_base_format(format)),
                     static_cast<unsigned>(t.texture_type()), t.true_mip_count(), g_frame);
             if (g_trace) {
                 const GLenum err = glGetError();
@@ -1191,6 +1191,11 @@ bool gl_ready() {
             glGetIntegerv(GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS, &vssbo);
             glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &maxubo);
             const char *ext = reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS));
+            // S3TC (BC1-3) textures upload compressed when the driver can
+            // sample them (DCRT_S3TC=0: always decode on the CPU).
+            dcgxm::g_s3tc = ext && std::strstr(ext, "GL_EXT_texture_compression_s3tc")
+                && (!std::getenv("DCRT_S3TC") || env_flag("DCRT_S3TC"));
+            GXM_LOG("S3TC textures: %s\n", dcgxm::g_s3tc ? "uploaded compressed" : "decoded on the CPU");
             const char *want_fetch = std::getenv("DCRT_FB_FETCH");
             const bool fetch_off = want_fetch && want_fetch[0] == '0';
             g_fb_fetch = ext && std::strstr(ext, "GL_EXT_shader_framebuffer_fetch") && !fetch_off;
