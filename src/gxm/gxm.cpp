@@ -8,6 +8,9 @@
 // the game owns (textures, surfaces) keep their documented 32-bit layout.
 #include <chrono>
 #include <thread>
+#include <deque>
+#include <condition_variable>
+#include <mutex>
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
@@ -647,7 +650,51 @@ struct TextureEntry {
     uint32_t checked_frame = ~0u;
     uint64_t sample_hash = 0; // textures over 256 KB, see texture_sample_hash
     bool ok = false;
+    bool async_pending = false; // a background decode is under way
 };
+
+// Background decode of big BC textures (the 2048 character portraits took
+// 100-185 ms each on the O30S, a visible hitch). A changed or new texture is
+// copied and decoded on a worker thread while the frame goes on; until then a
+// new texture shows nothing (transparent) and a changed one its old picture.
+// Results are uploaded at the next scene start. DCRT_ASYNC_TEX=0 turns it off;
+// DCRT_ASYNC_TEX_MIN=N sets the smallest side that qualifies (default 1024).
+const bool g_async_tex = !std::getenv("DCRT_ASYNC_TEX") || env_flag("DCRT_ASYNC_TEX");
+struct AsyncJob {
+    std::array<uint32_t, 4> key;
+    SceGxmTexture tex;
+    uint64_t hash;
+    std::vector<uint8_t> src, rgba;
+    uint32_t w = 0, h = 0;
+    std::chrono::steady_clock::time_point queued;
+};
+struct AsyncTex {
+    std::mutex m;
+    std::condition_variable cv;
+    std::deque<std::unique_ptr<AsyncJob>> todo, done;
+    std::thread worker;
+    bool started = false;
+    uint32_t pending = 0, finished = 0, discarded = 0;
+    double wait_ms = 0;
+};
+AsyncTex g_async;
+
+void async_worker() {
+    for (;;) {
+        std::unique_ptr<AsyncJob> j;
+        {
+            std::unique_lock<std::mutex> l(g_async.m);
+            g_async.cv.wait(l, [] { return !g_async.todo.empty(); });
+            j = std::move(g_async.todo.front());
+            g_async.todo.pop_front();
+        }
+        dcgxm::async_decode(j->tex, j->src.data(), j->rgba, j->w, j->h);
+        j->src.clear();
+        j->src.shrink_to_fit();
+        std::lock_guard<std::mutex> l(g_async.m);
+        g_async.done.push_back(std::move(j));
+    }
+}
 
 struct KeyHash {
     size_t operator()(const std::array<uint32_t, 4> &k) const {
@@ -775,6 +822,13 @@ void bind_texture(GLuint unit, const SceGxmTexture &t, const Surface *current_ta
 
     TextureEntry &e = g_textures[key];
     const GLenum target = dcgxm::texture_target(t);
+    if (e.async_pending && e.texture) {
+        glBindTexture(e.target, e.texture);
+        dcgxm::apply_sampler_state(t, e.target);
+        if (!no_swizzle)
+            dcgxm::apply_swizzle(format, e.target);
+        return;
+    }
     bool upload = false;
     if (!e.texture) {
         glGenTextures(1, &e.texture);
@@ -802,7 +856,38 @@ void bind_texture(GLuint unit, const SceGxmTexture &t, const Surface *current_ta
                 changed |= h != e.hash;
             }
         }
-        if (changed) {
+        static const uint32_t async_min = std::getenv("DCRT_ASYNC_TEX_MIN")
+            ? static_cast<uint32_t>(std::strtoul(std::getenv("DCRT_ASYNC_TEX_MIN"), nullptr, 10)) : 1024u;
+        uint32_t src_bytes = 0;
+        if (changed && g_async_tex && dcgxm::async_candidate(t, src_bytes, async_min) && src_bytes <= e.size) {
+            ProfTimer pt(PROF_TEX_UPLOAD);
+            e.hash = h;
+            if (upload) {
+                // Transparent until the decode lands, never an incomplete texture.
+                const uint32_t clear = 0;
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, &clear);
+                e.ok = true;
+            }
+            auto j = std::make_unique<AsyncJob>();
+            j->key = key;
+            j->tex = t;
+            j->hash = h;
+            j->src.assign(gptr<const uint8_t>(address), gptr<const uint8_t>(address) + src_bytes);
+            j->queued = std::chrono::steady_clock::now();
+            e.async_pending = true;
+            std::lock_guard<std::mutex> l(g_async.m);
+            if (!g_async.started) {
+                g_async.started = true;
+                g_async.worker = std::thread(async_worker);
+                g_async.worker.detach();
+            }
+            g_async.todo.push_back(std::move(j));
+            g_async.pending++;
+            g_async.cv.notify_one();
+        } else if (changed) {
             ProfTimer pt(PROF_TEX_UPLOAD);
             e.hash = h;
             while (glGetError() != GL_NO_ERROR) {}
@@ -830,6 +915,44 @@ void bind_texture(GLuint unit, const SceGxmTexture &t, const Surface *current_ta
     dcgxm::apply_sampler_state(t, e.target);
     if (!no_swizzle)
         dcgxm::apply_swizzle(format, e.target);
+}
+
+// Uploads the textures the worker has decoded (GL thread, at scene start).
+void async_collect() {
+    if (!g_async.started)
+        return;
+    std::deque<std::unique_ptr<AsyncJob>> got;
+    {
+        std::lock_guard<std::mutex> l(g_async.m);
+        got.swap(g_async.done);
+    }
+    if (got.empty())
+        return;
+    ProfTimer pt(PROF_TEX_UPLOAD);
+    glActiveTexture(GL_TEXTURE0);
+    for (auto &j : got) {
+        auto it = g_textures.find(j->key);
+        if (it == g_textures.end())
+            continue;
+        TextureEntry &e = it->second;
+        e.async_pending = false;
+        if (e.hash != j->hash) {
+            // Changed again meanwhile: look at it afresh on its next use.
+            e.hash = 0;
+            e.checked_frame = ~0u;
+            g_async.discarded++;
+            continue;
+        }
+        glBindTexture(GL_TEXTURE_2D, e.texture);
+        dcgxm::async_upload(j->rgba.data(), j->w, j->h);
+        g_async.finished++;
+        g_async.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - j->queued).count();
+        if (g_trace)
+            GXM_LOG("background texture %ux%u (to %ux%u) ready after %.0f ms (frame %u)\n", gxm::get_width(j->tex),
+                gxm::get_height(j->tex), j->w, j->h,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - j->queued).count(), g_frame);
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
 }
 
 // ---- shaders ---------------------------------------------------------------
@@ -3162,6 +3285,7 @@ static int hle_sceGxmBeginScene(Context *ctx, uint32_t flags, const RenderTarget
         const uint32_t key = depth ? (depth->depth_data | 1) : 1;
         ctx->target = get_surface(key, rt->width, rt->height, rt->width, SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR);
     }
+    async_collect();
     gl_cache_reset(); // get_surface and the clears below change state
     glBindFramebuffer(GL_FRAMEBUFFER, ctx->target->fbo);
     ctx->target->writes++;

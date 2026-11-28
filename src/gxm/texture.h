@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Turning SceGxmTexture memory into OpenGL ES textures.
 #pragma once
+#include <vector>
 
 #include <cstdint>
 
@@ -20,6 +21,15 @@ uint32_t texture_source_size(const SceGxmTexture &texture);
 // the texture object bound to texture_target(). Returns false when the
 // format cannot be shown (the texture is then left as is).
 bool upload_texture(const SceGxmTexture &texture);
+
+// Background decoding of big BC1-3 textures (see gxm.cpp): whether one
+// qualifies (and the bytes of guest memory it reads), the decode itself (any
+// thread, from a copy of those bytes) and the upload into the bound 2D
+// texture (GL thread).
+bool async_candidate(const SceGxmTexture &texture, uint32_t &src_bytes, uint32_t min_side);
+void async_decode(const SceGxmTexture &texture, const uint8_t *src, std::vector<uint8_t> &rgba, uint32_t &w, uint32_t &h);
+void async_upload(const uint8_t *rgba, uint32_t w, uint32_t h);
+uint32_t half_threshold();
 
 // Set when the driver samples S3TC (BC1-3): those textures are then
 // uploaded compressed instead of decoded on the CPU.

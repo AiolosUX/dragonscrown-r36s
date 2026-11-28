@@ -379,6 +379,58 @@ static void palette_to_rgba(uint32_t *dst, const uint8_t *src, uint32_t width, u
     }
 }
 
+// DCRT_TEX_HALF=N (default by render size, 0 off): single-level BC
+// textures whose larger side is at least N are decoded at half size.
+uint32_t half_threshold() {
+    static const uint32_t v = [] {
+        const char *e = std::getenv("DCRT_TEX_HALF");
+        if (e)
+            return static_cast<uint32_t>(std::strtoul(e, nullptr, 10));
+        // When surfaces are drawn at half the Vita's size or less the 1024s
+        // are halved too; otherwise only the 2048s.
+        return render_scale() <= 0.5f ? 1024u : 2048u;
+    }();
+    return v;
+}
+
+bool async_candidate(const SceGxmTexture &t, uint32_t &src_bytes, uint32_t min_side) {
+    const SceGxmTextureBaseFormat base = gxm::get_base_format(gxm::get_format(t));
+    const int bc = base == SCE_GXM_TEXTURE_BASE_FORMAT_UBC1 ? 1 : base == SCE_GXM_TEXTURE_BASE_FORMAT_UBC2 ? 2
+        : base == SCE_GXM_TEXTURE_BASE_FORMAT_UBC3 ? 3 : 0;
+    if (!bc || g_s3tc || t.texture_type() != SCE_GXM_TEXTURE_SWIZZLED || texture_target(t) != GL_TEXTURE_2D)
+        return false;
+    const uint32_t w = gxm::get_width(t), h = gxm::get_height(t);
+    if (std::max(w, h) < min_side || w % 8 || h % 8 || get_upload_mip(t.true_mip_count(), w, h) > 1)
+        return false;
+    src_bytes = (w / 4) * (h / 4) * (bc == 1 ? 8u : 16u);
+    return true;
+}
+
+void async_decode(const SceGxmTexture &t, const uint8_t *src, std::vector<uint8_t> &rgba, uint32_t &w, uint32_t &h) {
+    const SceGxmTextureBaseFormat base = gxm::get_base_format(gxm::get_format(t));
+    const int bc = base == SCE_GXM_TEXTURE_BASE_FORMAT_UBC1 ? 1 : base == SCE_GXM_TEXTURE_BASE_FORMAT_UBC2 ? 2 : 3;
+    const uint32_t tw = gxm::get_width(t), th = gxm::get_height(t);
+    const uint32_t hf = half_threshold();
+    const bool half = hf && std::max(tw, th) >= hf;
+    rgba.resize(size_t(tw >> half) * (th >> half) * 4);
+    decode_bc_swizzled(rgba.data(), src, tw, th, bc, half);
+    w = tw >> half;
+    h = th >> half;
+}
+
+void async_upload(const uint8_t *rgba, uint32_t w, uint32_t h) {
+    GlFormat glf;
+    if (!gl_format(SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8, glf))
+        return;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(glf.internal), static_cast<GLsizei>(w), static_cast<GLsizei>(h), 0,
+        glf.format, glf.type, rgba);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+}
+
 bool upload_texture(const SceGxmTexture &gxm_texture) {
     const SceGxmTextureFormat fmt = gxm::get_format(gxm_texture);
     const SceGxmTextureBaseFormat base_format = gxm::get_base_format(fmt);
@@ -534,14 +586,7 @@ bool upload_texture(const SceGxmTexture &gxm_texture) {
 
         // Fused BC1-3 decode; DCRT_TEX_HALF=N (default by screen size, 0 off) halves
         // single-level textures whose larger side is at least N.
-        static const uint32_t half_from = [] {
-            const char *v = std::getenv("DCRT_TEX_HALF");
-            if (v)
-                return static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
-            // By render size: when surfaces are drawn at half the Vita's
-            // size or less the 1024s are halved too; otherwise only the 2048s.
-            return render_scale() <= 0.5f ? 1024u : 2048u;
-        }();
+        const uint32_t half_from = half_threshold();
         const int bc_fmt = base_format == SCE_GXM_TEXTURE_BASE_FORMAT_UBC1 ? 1
             : base_format == SCE_GXM_TEXTURE_BASE_FORMAT_UBC2 ? 2
             : base_format == SCE_GXM_TEXTURE_BASE_FORMAT_UBC3 ? 3 : 0;
