@@ -2057,11 +2057,78 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
         count = static_cast<uint32_t>(fan.size());
     }
     const size_t index_at = g_index_ring.push(index_data, index_size * count, index_size);
+    // DCRT_PROBE_FRAMES=a-b with DCRT_PROBE_RECT=x,y,w,h (in 960x544 screen
+    // pixels; debugging): for each draw of those frames into a full-size
+    // surface, read the rectangle before and after and log the draw's state
+    // when it changed pixels there. Use with DCRT_BATCH=0.
+    static const struct RectProbe {
+        uint32_t f0 = 1, f1 = 0;
+        int x = 0, y = 0, w = 0, h = 0;
+        RectProbe() {
+            const char *f = std::getenv("DCRT_PROBE_FRAMES"), *r = std::getenv("DCRT_PROBE_RECT");
+            if (!f || !r || std::sscanf(r, "%d,%d,%d,%d", &x, &y, &w, &h) != 4)
+                return;
+            unsigned a = 0, b = 0;
+            if (std::sscanf(f, "%u-%u", &a, &b) == 2) { f0 = a; f1 = b; }
+        }
+    } rp;
+    const bool rect_probe = rp.f0 <= rp.f1 && g_frame >= rp.f0 && g_frame <= rp.f1 && target
+        && target->width == 960 && rp.w > 0;
+    static std::vector<uint8_t> rp_before, rp_after;
+    int rx = 0, ry = 0, rw = 0, rh = 0;
+    if (rect_probe) {
+        const float sx = static_cast<float>(target->gl_width) / target->width;
+        const float sy = static_cast<float>(target->gl_height) / target->height;
+        rx = static_cast<int>(rp.x * sx);
+        rw = std::max(1, static_cast<int>(rp.w * sx));
+        rh = std::max(1, static_cast<int>(rp.h * sy));
+        // GL rows run bottom up; the surface is drawn y-flipped like the Vita.
+        ry = static_cast<int>(rp.y * sy);
+        rp_before.resize(static_cast<size_t>(rw) * rh * 4);
+        rp_after.resize(rp_before.size());
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        glReadPixels(rx, ry, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, rp_before.data());
+    }
     {
         ProfTimer pt(PROF_GL_DRAW);
         pack_upload();
         glDrawElements(mode, static_cast<GLsizei>(count), index_size == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT,
             reinterpret_cast<const void *>(index_at));
+    }
+
+    if (rect_probe) {
+        glReadPixels(rx, ry, rw, rh, GL_RGBA, GL_UNSIGNED_BYTE, rp_after.data());
+        uint32_t changed = 0, sum[4] = {};
+        int bx0 = rw, by0 = rh, bx1 = -1, by1 = -1;
+        for (int yy = 0; yy < rh; yy++)
+            for (int xx = 0; xx < rw; xx++) {
+                const size_t o = (static_cast<size_t>(yy) * rw + xx) * 4;
+                if (std::memcmp(&rp_before[o], &rp_after[o], 4)) {
+                    changed++;
+                    for (int k = 0; k < 4; k++) sum[k] += rp_after[o + k];
+                    bx0 = std::min(bx0, xx); by0 = std::min(by0, yy);
+                    bx1 = std::max(bx1, xx); by1 = std::max(by1, yy);
+                }
+            }
+        if (changed) {
+            GXM_LOG("rect f%u d%u: surf %#x vp %08x fp %08x prim %#x n %u | changed %u avg %u,%u,%u,%u box %d,%d-%d,%d"
+                    " | depth %d/%d stencil f%u ref %u m%#x/%#x ops %u/%u/%u dfunc %u dw %d | blend %d cmask %#x"
+                    " %d/%d %d %d/%d %d fetch %d | tex %d %08x %08x\n",
+                g_frame, g_scene_draws + 1, target->address, vp.program->binary_guid, fp.program->binary_guid, prim,
+                index_count, changed, sum[0] / changed, sum[1] / changed, sum[2] / changed, sum[3] / changed, bx0, by0,
+                bx1, by1, ctx->has_depth ? 1 : 0, ctx->has_depth && !ctx->depth.disabled() ? 1 : 0,
+                ctx->stencil_func >> 25, ctx->stencil_ref, ctx->stencil_compare_mask, ctx->stencil_write_mask,
+                static_cast<unsigned>(ctx->stencil_fail), static_cast<unsigned>(ctx->depth_fail),
+                static_cast<unsigned>(ctx->depth_pass), ctx->depth_func >> 22,
+                ctx->depth_write == SCE_GXM_DEPTH_WRITE_ENABLED ? 1 : 0, fp.has_blend ? 1 : 0,
+                fp.has_blend ? fp.blend.colorMask : 0xF, fp.has_blend ? fp.blend.colorFunc : 0,
+                fp.has_blend ? fp.blend.alphaFunc : 0, fp.has_blend ? fp.blend.colorSrc : 0,
+                fp.has_blend ? fp.blend.colorDst : 0, fp.has_blend ? fp.blend.alphaSrc : 0,
+                fp.has_blend ? fp.blend.alphaDst : 0, fp.fetch_blend,
+                static_cast<int>(fp.textures_used.count()),
+                fp.textures_used[0] ? reinterpret_cast<const uint32_t *>(&ctx->textures[0])[0] : 0u,
+                fp.textures_used[0] ? reinterpret_cast<const uint32_t *>(&ctx->textures[0])[1] : 0u);
+        }
     }
 
     // DCRT_SPLIT_PASS=1 (debugging): end the render pass after every draw
