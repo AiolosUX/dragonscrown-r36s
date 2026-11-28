@@ -1,0 +1,43 @@
+#!/bin/bash
+
+XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
+
+if [ -d "/opt/system/Tools/PortMaster/" ]; then
+  controlfolder="/opt/system/Tools/PortMaster"
+elif [ -d "/opt/tools/PortMaster/" ]; then
+  controlfolder="/opt/tools/PortMaster"
+elif [ -d "$XDG_DATA_HOME/PortMaster/" ]; then
+  controlfolder="$XDG_DATA_HOME/PortMaster"
+else
+  controlfolder="/roms/ports/PortMaster"
+fi
+
+source $controlfolder/control.txt
+
+export PORT_32BIT="Y"
+
+[ -f "${controlfolder}/mod_${CFW_NAME}.txt" ] && source "${controlfolder}/mod_${CFW_NAME}.txt"
+
+get_controls
+
+GAMEDIR=/$directory/ports/dragonscrown
+
+> "$GAMEDIR/log.txt" && exec > >(tee "$GAMEDIR/log.txt") 2>&1
+
+cd "$GAMEDIR"
+
+$ESUDO chmod +x "$GAMEDIR/dcrt"
+
+export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
+export DCRT_APP0="$GAMEDIR/gamedata"
+export DCRT_SAVE="$GAMEDIR/save"
+# One mapped vertex buffer ring: faster on Mali, and fences keep it safe.
+export DCRT_RING=unsync
+mkdir -p "$DCRT_SAVE"
+
+$GPTOKEYB "dcrt" &
+pm_platform_helper "$GAMEDIR/dcrt"
+
+./dcrt --run gamedata/eboot.bin
+
+pm_finish

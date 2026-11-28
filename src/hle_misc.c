@@ -163,7 +163,50 @@ static int hle__sceAppMgrGetAppState(void *state, uint32_t size, uint32_t ver)
     return 0;
 }
 
+/* ---- touch: there is no touch panel, so reads report no touches ---- */
+
+#define TOUCH_DATA_BYTES 144 /* SceTouchData: timeStamp, status, reportNum, 8 reports */
+
+static int touch_read(uint32_t port, uint8_t *data, int n)
+{
+    if (port > 1 || !data || n <= 0)
+        return (int)0x80350001; /* invalid arg */
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const uint64_t us = (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+    if (n > 64)
+        n = 64;
+    memset(data, 0, (size_t)n * TOUCH_DATA_BYTES);
+    for (int i = 0; i < n; i++)
+        memcpy(data + (size_t)i * TOUCH_DATA_BYTES, &us, sizeof(us));
+    return n;
+}
+
+static int hle_sceTouchRead(uint32_t port, uint8_t *data, int n) { return touch_read(port, data, n); }
+static int hle_sceTouchPeek(uint32_t port, uint8_t *data, int n) { return touch_read(port, data, n); }
+
+/* SceTouchPanelInfo: active area and display area (min x, min y, max x,
+ * max y as int16), min and max force, then reserved bytes. */
+static int hle_sceTouchGetPanelInfo(uint32_t port, int16_t *info)
+{
+    if (port > 1 || !info)
+        return (int)0x80350001;
+    memset(info, 0, 48);
+    const int16_t max_y = port == 0 ? 1087 : 889;
+    info[0] = 0; info[1] = 0; info[2] = 1919; info[3] = max_y;
+    info[4] = 0; info[5] = 0; info[6] = 1919; info[7] = max_y;
+    ((uint8_t *)info)[16] = 1;
+    ((uint8_t *)info)[17] = 128;
+    return 0;
+}
+
 const HleNamed hle_misc_table[] = {
+    HLE("SceTouch", sceTouchRead),
+    HLE("SceTouch", sceTouchPeek),
+    HLE("SceTouch", sceTouchGetPanelInfo),
+    HLE_AS("SceTouch", "sceTouchSetSamplingState", hle_ok),
+    HLE_AS("SceTouch", "sceTouchEnableTouchForce", hle_ok),
+    HLE_AS("SceTouch", "sceTouchDisableTouchForce", hle_ok),
     HLE_AS("SceSysmodule", "sceSysmoduleLoadModule", hle_ok),
     HLE_AS("SceSysmodule", "sceSysmoduleUnloadModule", hle_ok),
     HLE_AS("SceSysmodule", "sceSysmoduleIsLoaded", hle_ok),
