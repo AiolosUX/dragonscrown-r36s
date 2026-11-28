@@ -27,3 +27,7 @@ There is no touch screen, so touch controls are not available.
 
 - `performance=1` (default): renders at a lower resolution for more speed.
 - `performance=0`: sharper picture, slower.
+
+## Reporting problems
+
+Each launch writes `dragonscrown/log.txt`: your device, firmware, RAM, the runtime build, any errors, and an fps and RAM summary when the game exits (also saved alone in `dragonscrown/perf.txt`). Quit with Select + Start so the summary is written, then attach `log.txt` to your GitHub issue and say which part of the game you were in. The log has no game data in it.
