@@ -239,6 +239,19 @@ struct Context {
 bool g_gl_tried, g_gl_ok;
 bool g_fb_fetch; // GL_EXT_shader_framebuffer_fetch, or ARM's (g_fb_fetch_arm)
 bool g_fb_fetch_arm; // only GL_ARM_shader_framebuffer_fetch: shaders are rewritten
+
+// Time spent per frame-report period, in ns, shown with DCRT_TRACE_GXM=1.
+enum { PROF_DRAW, PROF_TEX_HASH, PROF_TEX_UPLOAD, PROF_SHADER, PROF_END_SCENE, PROF_PRESENT, PROF_COUNT };
+uint64_t g_prof[PROF_COUNT];
+struct ProfTimer {
+    int slot;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    explicit ProfTimer(int s) : slot(s) {}
+    ~ProfTimer() {
+        g_prof[slot] += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+    }
+};
 GLint g_ubo_align = 256;
 uint32_t g_frame;
 uint32_t g_draws, g_scenes; // since the last stats line
@@ -600,8 +613,13 @@ void bind_texture(GLuint unit, const SceGxmTexture &t, const Surface *current_ta
     glBindTexture(e.target, e.texture);
     if (e.checked_frame != g_frame && (upload || g_rehash)) {
         e.checked_frame = g_frame;
-        const uint64_t h = hash_memory(gptr<const void>(address), e.size);
+        uint64_t h;
+        {
+            ProfTimer pt(PROF_TEX_HASH);
+            h = hash_memory(gptr<const void>(address), e.size);
+        }
         if (h != e.hash || upload) {
+            ProfTimer pt(PROF_TEX_UPLOAD);
             e.hash = h;
             while (glGetError() != GL_NO_ERROR) {}
             e.ok = dcgxm::upload_texture(t);
@@ -718,6 +736,7 @@ GLuint fragment_shader(FragmentProgram &fp, const Context &ctx) {
     auto it = fp.shaders.find(key);
     if (it != fp.shaders.end())
         return it->second;
+    ProfTimer pt(PROF_SHADER);
     std::string src = translate(fp.program, hints, "frag");
     // Debugging rewrites of the translated fragment shader, to find what in
     // the textured shaders trips the Mali DATA_INVALID_FAULT:
@@ -1869,6 +1888,7 @@ static int hle_sceGxmEndScene(Context *ctx, const Notification *vertex_notify, c
         return ERR_INVALID_POINTER;
     if (!ctx->in_scene)
         return ERR_NOT_WITHIN_SCENE;
+    ProfTimer pt(PROF_END_SCENE);
     ctx->in_scene = false;
     g_scenes++;
     if (ctx->target && g_readback)
@@ -1901,6 +1921,7 @@ static int hle_sceGxmEndScene(Context *ctx, const Notification *vertex_notify, c
 static int hle_sceGxmDraw(Context *ctx, uint32_t prim, uint32_t index_format, const void *indices, uint32_t count) {
     if (ctx && ctx->in_scene && !ctx->target)
         return 0; // no renderer: accept and drop
+    ProfTimer pt(PROF_DRAW);
     return draw(ctx, static_cast<SceGxmPrimitiveType>(prim), static_cast<SceGxmIndexFormat>(index_format), indices,
         count);
 }
@@ -1999,6 +2020,16 @@ static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, co
         GXM_LOG("frame %u: %u scenes, %u draws since last report, %zu textures, %zu surfaces, %.1f fps, %u gpu faults seen\n",
             g_frame, g_scenes, g_draws, g_textures.size(), g_surfaces.size(),
             (g_frame > 3 && secs > 0) ? 60.0 / secs : 0.0, g_kmsg_faults);
+        if (g_frame > 3) {
+            const double f = 1e-6 / 60.0; // ns per 60 frames -> ms per frame
+            const double frame_ms = secs * 1000.0 / 60.0;
+            const double gl = (g_prof[PROF_DRAW] + g_prof[PROF_END_SCENE] + g_prof[PROF_PRESENT]) * f;
+            GXM_LOG("frame %u time: %.1f ms/frame = draws %.1f (texture hash %.1f, upload %.1f, shaders %.1f)"
+                    " + end scene %.1f + present %.1f + game %.1f\n",
+                g_frame, frame_ms, g_prof[PROF_DRAW] * f, g_prof[PROF_TEX_HASH] * f, g_prof[PROF_TEX_UPLOAD] * f,
+                g_prof[PROF_SHADER] * f, g_prof[PROF_END_SCENE] * f, g_prof[PROF_PRESENT] * f, frame_ms - gl);
+        }
+        std::memset(g_prof, 0, sizeof g_prof);
         g_scenes = g_draws = 0;
     }
     if (g_display_cb)
@@ -2007,6 +2038,7 @@ static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, co
 }
 
 int gxm_present_surface(const void *base, uint32_t width, uint32_t height) {
+    ProfTimer pt(PROF_PRESENT);
     if (g_frame <= 2 || g_frame % 300 == 0) {
         char when[32];
         std::snprintf(when, sizeof when, "frame %u", g_frame);
