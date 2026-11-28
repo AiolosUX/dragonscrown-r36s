@@ -83,6 +83,7 @@ static int g_tried, g_active;
 static SDL_Window *g_window;
 static SDL_GLContext g_ctx;
 static SDL_GameController *g_pad;
+static int g_win_w, g_win_h;
 static GLuint g_tex, g_prog;
 static int g_gles3;
 /* The GL context can be current in one thread at a time. Users take it
@@ -237,6 +238,8 @@ int video_init(void)
     p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     int w, h;
     p_SDL_GL_GetDrawableSize(g_window, &w, &h);
+    g_win_w = w;
+    g_win_h = h;
     fprintf(stderr, "[dcrt] video: window %dx%d, %s\n", w, h,
             (const char *)p_glGetString(GL_VERSION));
     fprintf(stderr, "[dcrt] video: renderer %s\n", (const char *)p_glGetString(GL_RENDERER));
@@ -248,6 +251,12 @@ int video_init(void)
 }
 
 int video_active(void) { return g_active; }
+
+void video_window_size(int *w, int *h)
+{
+    *w = g_win_w;
+    *h = g_win_h;
+}
 
 int video_gles3(void) { return g_active && g_gles3; }
 

@@ -17,6 +17,8 @@ extern "C" {
 /* Opens the window on first use. Returns 0 when video is available. */
 int video_init(void);
 int video_active(void);
+/* The window's drawable size (0x0 before video_init). */
+void video_window_size(int *w, int *h);
 
 /* 1 when the GL context is OpenGL ES 3.1, which the GXM renderer needs. */
 int video_gles3(void);

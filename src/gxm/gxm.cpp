@@ -478,13 +478,23 @@ void pack_upload() {
 }
 
 // DCRT_RES_SCALE=f renders every surface at f times its size (0.25-2).
-// The O30S shows 640x480, so the Vita's 960x544 can be drawn smaller with
-// little visible loss; the GPU's fragment work falls with the pixel count.
+// By default surfaces are drawn no bigger than the screen shows them: a
+// 640x480 screen shows the Vita's 960x544 at 640x363, so 0.667. The GPU's
+// fragment work falls with the pixel count, with little visible loss.
 float res_scale() {
     static const float f = [] {
         const char *v = std::getenv("DCRT_RES_SCALE");
-        float x = v ? static_cast<float>(std::atof(v)) : 1.0f;
-        return x >= 0.25f && x <= 2.0f ? x : 1.0f;
+        if (v) {
+            const float x = static_cast<float>(std::atof(v));
+            return x >= 0.25f && x <= 2.0f ? x : 1.0f;
+        }
+        int w = 0, h = 0;
+        video_window_size(&w, &h);
+        if (w <= 0 || h <= 0)
+            return 1.0f;
+        const float x = std::min({1.0f, w / 960.0f, h / 544.0f});
+        GXM_LOG("surfaces drawn at %.3f of their size for a %dx%d screen\n", x, w, h);
+        return std::max(0.5f, x);
     }();
     return f;
 }
