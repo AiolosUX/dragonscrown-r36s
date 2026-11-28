@@ -326,7 +326,8 @@ static void pump(void)
     if (g_pad) {
         static const struct { SDL_GameControllerButton sdl; uint32_t vita; } map[] = {
             {SDL_CONTROLLER_BUTTON_A, B_CROSS},     {SDL_CONTROLLER_BUTTON_B, B_CIRCLE},
-            {SDL_CONTROLLER_BUTTON_X, B_SQUARE},    {SDL_CONTROLLER_BUTTON_Y, B_TRIANGLE},
+            /* X and Y as their letters sit on the O30S (X top, Y left). */
+            {SDL_CONTROLLER_BUTTON_X, B_TRIANGLE},  {SDL_CONTROLLER_BUTTON_Y, B_SQUARE},
             {SDL_CONTROLLER_BUTTON_BACK, B_SELECT}, {SDL_CONTROLLER_BUTTON_START, B_START},
             {SDL_CONTROLLER_BUTTON_LEFTSHOULDER, B_L},
             {SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, B_R},

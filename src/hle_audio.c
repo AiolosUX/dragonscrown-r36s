@@ -229,10 +229,11 @@ static int hle_sceAudioOutOutput(int id, const int16_t *buf)
     }
     uint32_t bytes = n * sizeof(int16_t);
     p_SDL_QueueAudio(p->dev, p->mix, bytes);
-    /* Block while more than two device buffers (2048 frames, about 43 ms)
+    /* Block while more than four device buffers (4096 frames, about 85 ms)
      * wait, like the Vita's blocking output. SDL pads with silence when
-     * a device buffer can't be filled, so the queue must stay above one. */
-    const uint32_t per = (2048 + p->len - 1) / p->len;
+     * a device buffer can't be filled, and the game's sound thread can
+     * miss its turn for a while on a slow frame, so keep a good margin. */
+    const uint32_t per = (4096 + p->len - 1) / p->len;
     const uint32_t keep = bytes * (per > 2 ? per : 2);
     struct timespec ts = {0, 1000000};
     while (p_SDL_GetQueuedAudioSize(p->dev) > keep)
