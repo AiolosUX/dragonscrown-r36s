@@ -27,6 +27,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|armv7.*|armhf)$")
                      src/hle_ngs.c src/hle_ult.c src/hle_audio.c src/hle_net.c src/video.c
                      src/thunk.S)
   target_compile_options(dcrt PRIVATE -marm)
+  # LibAtrac9 (MIT, Alex Barney) decodes the game's ATRAC9 sound.
+  file(GLOB LIBATRAC9_SOURCES third_party/libatrac9/*.c)
+  add_library(atrac9 STATIC ${LIBATRAC9_SOURCES})
+  target_compile_options(atrac9 PRIVATE -O2 -w)
+  target_link_libraries(dcrt PRIVATE atrac9)
   find_package(Threads REQUIRED)
   # SDL2 and GLES are opened with dlopen at run time; only their headers are
   # needed to build.
