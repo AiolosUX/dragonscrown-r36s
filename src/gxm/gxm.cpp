@@ -468,9 +468,23 @@ void pack_upload() {
     g_pack.data.clear();
 }
 
+// DCRT_RES_SCALE=f renders every surface at f times its size (0.25-2).
+// The O30S shows 640x480, so the Vita's 960x544 can be drawn smaller with
+// little visible loss; the GPU's fragment work falls with the pixel count.
+float res_scale() {
+    static const float f = [] {
+        const char *v = std::getenv("DCRT_RES_SCALE");
+        float x = v ? static_cast<float>(std::atof(v)) : 1.0f;
+        return x >= 0.25f && x <= 2.0f ? x : 1.0f;
+    }();
+    return f;
+}
+GLint rs(float v) { return static_cast<GLint>(std::lround(v * res_scale())); }
+
 struct Surface {
     uint32_t address = 0;
     uint32_t width = 0, height = 0, stride = 0;
+    uint32_t gl_width = 0, gl_height = 0; // the GL picture, see res_scale
     uint32_t format = 0;
     GLuint fbo = 0, texture = 0, depth = 0;
 };
@@ -526,6 +540,8 @@ Surface *get_surface(uint32_t address, uint32_t width, uint32_t height, uint32_t
     s.height = height;
     s.stride = stride;
     s.format = format;
+    s.gl_width = static_cast<uint32_t>(std::max<GLint>(1, rs(static_cast<float>(width))));
+    s.gl_height = static_cast<uint32_t>(std::max<GLint>(1, rs(static_cast<float>(height))));
 
     GLenum internal = color_internal_format(format);
     glGenTextures(1, &s.texture);
@@ -552,14 +568,15 @@ Surface *get_surface(uint32_t address, uint32_t width, uint32_t height, uint32_t
         case GL_RG8: f = GL_RG; break;
         default: break;
         }
-        glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(in), static_cast<GLsizei>(width),
-            static_cast<GLsizei>(height), 0, f, t, nullptr);
+        glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(in), static_cast<GLsizei>(s.gl_width),
+            static_cast<GLsizei>(s.gl_height), 0, f, t, nullptr);
     };
     alloc(internal);
 
     glGenRenderbuffers(1, &s.depth);
     glBindRenderbuffer(GL_RENDERBUFFER, s.depth);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, static_cast<GLsizei>(s.gl_width),
+        static_cast<GLsizei>(s.gl_height));
 
     glGenFramebuffers(1, &s.fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, s.fbo);
@@ -1086,6 +1103,8 @@ void set_default_region_clip_and_viewport(Context *ctx, uint32_t x_max, uint32_t
 }
 
 void write_back(const Surface &s) {
+    if (s.gl_width != s.width || s.gl_height != s.height)
+        return; // drawn at another size (DCRT_RES_SCALE)
     if (gxm::get_base_format(static_cast<SceGxmColorFormat>(s.format)) != SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8)
         return;
     glBindFramebuffer(GL_FRAMEBUFFER, s.fbo);
@@ -1184,19 +1203,20 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
         vinfo.z_offset = ctx->viewport_offset[2];
         vinfo.z_scale = ctx->viewport_scale[2];
         const float w = std::abs(2 * x_scale), h = std::abs(2 * y_scale);
-        glViewport(static_cast<GLint>(x_off - std::abs(x_scale)), static_cast<GLint>(std::min(ymin, ymax)),
-            static_cast<GLsizei>(w), static_cast<GLsizei>(h));
+        glViewport(rs(static_cast<float>(static_cast<GLint>(x_off - std::abs(x_scale)))),
+            rs(static_cast<float>(static_cast<GLint>(std::min(ymin, ymax)))), rs(w), rs(h));
     } else {
         vinfo.viewport_flip[1] = -1.0f;
         vinfo.viewport_flag = 0.0f;
         vinfo.z_offset = 0.0f;
         vinfo.z_scale = 1.0f;
         const GLsizei h = static_cast<GLsizei>(vinfo.screen_height);
-        glViewport(0, static_cast<GLint>(target->height) - h, static_cast<GLsizei>(vinfo.screen_width), h);
+        glViewport(0, rs(static_cast<float>(static_cast<GLint>(target->height) - h)), rs(vinfo.screen_width),
+            rs(static_cast<float>(h)));
     }
     glDepthRangef(0.0f, 1.0f);
     RenderFragInfo finfo{};
-    finfo.res_multiplier = 1.0f;
+    finfo.res_multiplier = res_scale();
     size_t at = g_uniform_ring.push(&vinfo, sizeof(vinfo), static_cast<size_t>(g_ubo_align));
     bind_ubo(2, g_uniform_ring.last, at, sizeof(vinfo));
     at = g_uniform_ring.push(&finfo, sizeof(finfo), static_cast<size_t>(g_ubo_align));
@@ -1213,8 +1233,9 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
         const GLint sy = (vinfo.viewport_flip[1] == -1.0f) ? static_cast<GLint>(ctx->clip_min[1])
                                                            : static_cast<GLint>(target->height - ctx->clip_max[1] - 1);
         glEnable(GL_SCISSOR_TEST);
-        glScissor(sx, sy, static_cast<GLsizei>(ctx->clip_max[0] - ctx->clip_min[0] + 1),
-            static_cast<GLsizei>(ctx->clip_max[1] - ctx->clip_min[1] + 1));
+        glScissor(rs(static_cast<float>(sx)), rs(static_cast<float>(sy)),
+            rs(static_cast<float>(ctx->clip_max[0] - ctx->clip_min[0] + 1)),
+            rs(static_cast<float>(ctx->clip_max[1] - ctx->clip_min[1] + 1)));
         break;
     }
     default:
@@ -1592,7 +1613,7 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     if (probe_frame >= 0 && g_frame == static_cast<uint32_t>(probe_frame) && target) {
         static std::vector<uint8_t> px;
         static uint32_t probe_index;
-        const uint32_t w = target->width, h = target->height;
+        const uint32_t w = target->gl_width, h = target->gl_height;
         px.resize(static_cast<size_t>(w) * h * 4);
         glPixelStorei(GL_PACK_ALIGNMENT, 4);
         glReadPixels(0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h), GL_RGBA, GL_UNSIGNED_BYTE, px.data());
@@ -2228,15 +2249,15 @@ int gxm_present_surface(const void *base, uint32_t width, uint32_t height) {
         }
         if (want && !video_gl_acquire()) {
             const Surface &s = it->second;
-            std::vector<uint8_t> px(static_cast<size_t>(s.width) * s.height * 4);
+            std::vector<uint8_t> px(static_cast<size_t>(s.gl_width) * s.gl_height * 4);
             glBindFramebuffer(GL_FRAMEBUFFER, s.fbo);
             glPixelStorei(GL_PACK_ALIGNMENT, 4);
-            glReadPixels(0, 0, static_cast<GLsizei>(s.width), static_cast<GLsizei>(s.height), GL_RGBA, GL_UNSIGNED_BYTE,
-                px.data());
+            glReadPixels(0, 0, static_cast<GLsizei>(s.gl_width), static_cast<GLsizei>(s.gl_height), GL_RGBA,
+                GL_UNSIGNED_BYTE, px.data());
             char name[64];
             std::snprintf(name, sizeof name, "frame%u.ppm", g_frame);
             if (FILE *f = std::fopen(name, "wb")) {
-                std::fprintf(f, "P6\n%u %u\n255\n", s.width, s.height);
+                std::fprintf(f, "P6\n%u %u\n255\n", s.gl_width, s.gl_height);
                 for (size_t i = 0; i < px.size(); i += 4)
                     std::fwrite(&px[i], 1, 3, f);
                 std::fclose(f);
