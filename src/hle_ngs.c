@@ -49,7 +49,10 @@ static int hle_sceNgsSystemGetRequiredMemorySize(const void *params,
         fprintf(stderr, "[dcrt] ngs: system params racks %d voices %d granularity %d rate %d modules %d\n",
                 p[0], p[1], p[2], p[3], p[4]);
     }
-    *size = 64 * 1024;
+    /* CRI Atom gives NGS a fixed work area and fails its setup if the
+     * system needs more than 0x1FF0 bytes. Our system lives elsewhere, so a
+     * small size is enough. */
+    *size = 0x1000;
     return 0;
 }
 
@@ -66,7 +69,10 @@ static int hle_sceNgsRackGetRequiredMemorySize(uint32_t sys,
                                                const int32_t *desc,
                                                uint32_t *size)
 {
-    *size = 4096 + 256u * (uint32_t)(desc[1] > 0 ? desc[1] : 1);
+    /* Racks are allocated by us, not in the game's buffer; keep the game's
+     * work area small like the system's. */
+    *size = 0x400;
+    (void)desc;
     return 0;
 }
 
