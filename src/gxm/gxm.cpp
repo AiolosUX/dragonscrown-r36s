@@ -244,7 +244,7 @@ bool g_fb_blend; // no usable fetch: in-shader blends become GL blending (ext_fe
 
 // Time spent per frame-report period, in ns, shown with DCRT_TRACE_GXM=1.
 enum { PROF_DRAW, PROF_TEX_HASH, PROF_TEX_UPLOAD, PROF_SHADER, PROF_END_SCENE, PROF_PRESENT, PROF_TEX_BIND, PROF_GL_DRAW,
-    PROF_COUNT };
+    PROF_PROGRAM, PROF_UNIFORMS, PROF_STATE, PROF_ATTRIBS, PROF_COUNT };
 uint64_t g_prof[PROF_COUNT];
 struct ProfTimer {
     int slot;
@@ -255,6 +255,12 @@ struct ProfTimer {
             std::chrono::steady_clock::now() - t0).count());
     }
 };
+// Adds the time since t to a slot and restarts t.
+void prof_mark(int slot, std::chrono::steady_clock::time_point &t) {
+    const auto now = std::chrono::steady_clock::now();
+    g_prof[slot] += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - t).count());
+    t = now;
+}
 GLint g_ubo_align = 256;
 uint32_t g_frame;
 uint32_t g_draws, g_scenes; // since the last stats line
@@ -1250,6 +1256,7 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
 
     VertexProgram &vp = *ctx->vertex_program;
     FragmentProgram &fp = *ctx->fragment_program;
+    auto pt_mark = std::chrono::steady_clock::now();
     GLuint vs = vertex_shader(vp);
     GLuint fs = fragment_shader(fp, *ctx);
     // DCRT_SIMPLE_FS=1|2 / DCRT_SIMPLE_VS=1 (debugging): draw the textured
@@ -1289,6 +1296,7 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     if (!program)
         return 0;
     c_glUseProgram(program);
+    prof_mark(PROF_PROGRAM, pt_mark);
     // Presenting a frame binds the window's framebuffer; the game can queue
     // a flip while a scene is open, so always draw into the scene's surface.
     c_glBindFramebuffer(GL_FRAMEBUFFER, target->fbo);
@@ -1298,6 +1306,13 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     auto upload_uniforms = [&](const UniformLayout &u, const void *default_buffer, GLuint binding) {
         if (!u.total)
             return;
+        if (g_trace) {
+            static std::unordered_map<const void *, bool> seen;
+            if (!seen[&u] && seen.size() < 40)
+                GXM_LOG("uniforms of %s %08x: %u bytes per draw\n", binding ? "fp" : "vp",
+                    binding ? fp.program->binary_guid : vp.program->binary_guid, u.total * 4);
+            seen[&u] = true;
+        }
         static std::vector<uint8_t> staging;
         staging.assign(u.total * 4, 0);
         const uint32_t def = SCE_GXM_DEFAULT_UNIFORM_BUFFER_CONTAINER_INDEX;
@@ -1408,6 +1423,7 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
         c_glDisable(GL_STENCIL_TEST);
     }
 
+    prof_mark(PROF_UNIFORMS, pt_mark); // uniforms, viewport, clip, cull, depth/stencil
     // Blending and colour mask come from the fragment program.
     if (fp.has_blend) {
         const SceGxmBlendInfo &b = fp.blend;
@@ -1444,6 +1460,7 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     }
 
     // Vertex streams: copy what the indices reach.
+    prof_mark(PROF_STATE, pt_mark); // blending and textures
     uint32_t max_index = 0;
     if (index_format == SCE_GXM_INDEX_FORMAT_U16) {
         const uint16_t *idx = static_cast<const uint16_t *>(indices);
@@ -1542,6 +1559,7 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
             glDisableVertexAttribArray(i);
     }
     enabled_attribs = now_enabled;
+    prof_mark(PROF_ATTRIBS, pt_mark);
 
     // DCRT_DRAW_DUMP=N logs the inputs of the first N draws: attribute
     // layout, the first vertices as floats, indices and vertex uniforms.
@@ -2334,9 +2352,11 @@ static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, co
             const double frame_ms = secs * 1000.0 / 60.0;
             const double gl = (g_prof[PROF_DRAW] + g_prof[PROF_END_SCENE] + g_prof[PROF_PRESENT]) * f;
             GXM_LOG("frame %u time: %.1f ms/frame = draws %.1f (textures %.1f: hash %.1f, upload %.1f; shaders %.1f;"
-                    " upload+glDrawElements %.1f) + end scene %.1f + present %.1f + game %.1f\n",
+                    " upload+glDrawElements %.1f; program %.1f, uniforms+depth state %.1f, blend+textures %.1f,"
+                    " vertex streams %.1f) + end scene %.1f + present %.1f + game %.1f\n",
                 g_frame, frame_ms, g_prof[PROF_DRAW] * f, g_prof[PROF_TEX_BIND] * f, g_prof[PROF_TEX_HASH] * f,
-                g_prof[PROF_TEX_UPLOAD] * f, g_prof[PROF_SHADER] * f, g_prof[PROF_GL_DRAW] * f, g_prof[PROF_END_SCENE] * f, g_prof[PROF_PRESENT] * f, frame_ms - gl);
+                g_prof[PROF_TEX_UPLOAD] * f, g_prof[PROF_SHADER] * f, g_prof[PROF_GL_DRAW] * f,
+                g_prof[PROF_PROGRAM] * f, g_prof[PROF_UNIFORMS] * f, g_prof[PROF_STATE] * f, g_prof[PROF_ATTRIBS] * f, g_prof[PROF_END_SCENE] * f, g_prof[PROF_PRESENT] * f, frame_ms - gl);
         }
         std::memset(g_prof, 0, sizeof g_prof);
         g_scenes = g_draws = 0;
