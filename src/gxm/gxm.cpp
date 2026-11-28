@@ -243,7 +243,8 @@ bool g_fb_fetch_arm; // only GL_ARM_shader_framebuffer_fetch: shaders are rewrit
 bool g_fb_blend; // no usable fetch: in-shader blends become GL blending (ext_fetch_to_blend)
 
 // Time spent per frame-report period, in ns, shown with DCRT_TRACE_GXM=1.
-enum { PROF_DRAW, PROF_TEX_HASH, PROF_TEX_UPLOAD, PROF_SHADER, PROF_END_SCENE, PROF_PRESENT, PROF_COUNT };
+enum { PROF_DRAW, PROF_TEX_HASH, PROF_TEX_UPLOAD, PROF_SHADER, PROF_END_SCENE, PROF_PRESENT, PROF_TEX_BIND, PROF_GL_DRAW,
+    PROF_COUNT };
 uint64_t g_prof[PROF_COUNT];
 struct ProfTimer {
     int slot;
@@ -835,6 +836,15 @@ std::string ext_fetch_to_blend(std::string src, uint32_t guid, bool &rewritten) 
         return src;
     src.replace(main_at, std::string("void main()").size(), "void dc_main()");
     src.insert(src.find('{', main_at) + 1, "\n    " + name + " = dc_dst;");
+    // DCRT_FB_SINGLE=1 (experiment): one pass only, taking the blend factor
+    // from the shader's alpha a*a (right for plain alpha blending only).
+    static const bool single = env_flag("DCRT_FB_SINGLE");
+    if (single) {
+        src += "\nvoid main()\n{\n    dc_dst = vec4(0.0);\n    dc_main();\n"
+               "    " + name + " = vec4(" + name + ".rgb, sqrt(" + name + ".a));\n}\n";
+        rewritten = true;
+        return src;
+    }
     src += "\nvoid main()\n{\n"
            "    dc_dst = vec4(0.0);\n    dc_main();\n    vec4 dc_a = " + name + ";\n"
            "    dc_dst = vec4(128.0 / 255.0);\n    dc_main();\n"
@@ -1283,9 +1293,12 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
         glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
 
     // Textures: fragment units 0-15, vertex units 16-31.
-    for (int i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; i++) {
-        if (fp.textures_used[i])
-            bind_texture(static_cast<GLuint>(i), ctx->textures[i], target);
+    {
+        ProfTimer pt(PROF_TEX_BIND);
+        for (int i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; i++) {
+            if (fp.textures_used[i])
+                bind_texture(static_cast<GLuint>(i), ctx->textures[i], target);
+        }
     }
 
     // Vertex streams: copy what the indices reach.
@@ -1514,9 +1527,12 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
         count = static_cast<uint32_t>(fan.size());
     }
     const size_t index_at = g_index_ring.push(index_data, index_size * count, index_size);
-    pack_upload();
-    glDrawElements(mode, static_cast<GLsizei>(count), index_size == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT,
-        reinterpret_cast<const void *>(index_at));
+    {
+        ProfTimer pt(PROF_GL_DRAW);
+        pack_upload();
+        glDrawElements(mode, static_cast<GLsizei>(count), index_size == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT,
+            reinterpret_cast<const void *>(index_at));
+    }
 
     // DCRT_SPLIT_PASS=1 (debugging): end the render pass after every draw
     // by reading one pixel back, to tell driver batching problems apart.
@@ -2034,6 +2050,12 @@ static int hle_sceGxmEndScene(Context *ctx, const Notification *vertex_notify, c
     ProfTimer pt(PROF_END_SCENE);
     ctx->in_scene = false;
     g_scenes++;
+    // Start the GPU on the finished scene now (DCRT_SCENE_FLUSH=0: not), so
+    // it can render while the game builds the next one. Without it the
+    // Mali driver only starts the render pass at the swap.
+    static const bool scene_flush = !std::getenv("DCRT_SCENE_FLUSH") || env_flag("DCRT_SCENE_FLUSH");
+    if (scene_flush && ctx->target && g_gl_ok)
+        glFlush();
     if (ctx->target && g_readback)
         write_back(*ctx->target);
     if (ctx->target) {
@@ -2167,10 +2189,10 @@ static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, co
             const double f = 1e-6 / 60.0; // ns per 60 frames -> ms per frame
             const double frame_ms = secs * 1000.0 / 60.0;
             const double gl = (g_prof[PROF_DRAW] + g_prof[PROF_END_SCENE] + g_prof[PROF_PRESENT]) * f;
-            GXM_LOG("frame %u time: %.1f ms/frame = draws %.1f (texture hash %.1f, upload %.1f, shaders %.1f)"
-                    " + end scene %.1f + present %.1f + game %.1f\n",
-                g_frame, frame_ms, g_prof[PROF_DRAW] * f, g_prof[PROF_TEX_HASH] * f, g_prof[PROF_TEX_UPLOAD] * f,
-                g_prof[PROF_SHADER] * f, g_prof[PROF_END_SCENE] * f, g_prof[PROF_PRESENT] * f, frame_ms - gl);
+            GXM_LOG("frame %u time: %.1f ms/frame = draws %.1f (textures %.1f: hash %.1f, upload %.1f; shaders %.1f;"
+                    " upload+glDrawElements %.1f) + end scene %.1f + present %.1f + game %.1f\n",
+                g_frame, frame_ms, g_prof[PROF_DRAW] * f, g_prof[PROF_TEX_BIND] * f, g_prof[PROF_TEX_HASH] * f,
+                g_prof[PROF_TEX_UPLOAD] * f, g_prof[PROF_SHADER] * f, g_prof[PROF_GL_DRAW] * f, g_prof[PROF_END_SCENE] * f, g_prof[PROF_PRESENT] * f, frame_ms - gl);
         }
         std::memset(g_prof, 0, sizeof g_prof);
         g_scenes = g_draws = 0;
