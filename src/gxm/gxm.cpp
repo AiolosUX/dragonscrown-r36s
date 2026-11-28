@@ -181,6 +181,9 @@ struct VertexProgram {
     gxp::TextureInfo textures_used;
     GLuint shader = 0;
     bool failed = false;
+    GLuint batch_shader = 0; // see vertex_shader_batched
+    bool batch_failed = false;
+    uint32_t batch_vecs = 0, batch_max = 0;
 };
 
 struct FragmentProgram {
@@ -244,7 +247,7 @@ bool g_fb_blend; // no usable fetch: in-shader blends become GL blending (ext_fe
 
 // Time spent per frame-report period, in ns, shown with DCRT_TRACE_GXM=1.
 enum { PROF_DRAW, PROF_TEX_HASH, PROF_TEX_UPLOAD, PROF_SHADER, PROF_END_SCENE, PROF_PRESENT, PROF_TEX_BIND, PROF_GL_DRAW,
-    PROF_PROGRAM, PROF_UNIFORMS, PROF_STATE, PROF_ATTRIBS, PROF_COUNT };
+    PROF_PROGRAM, PROF_UNIFORMS, PROF_STATE, PROF_ATTRIBS, PROF_BATCH, PROF_COUNT };
 uint64_t g_prof[PROF_COUNT];
 struct ProfTimer {
     int slot;
@@ -1242,6 +1245,310 @@ void c_glStencilMaskSeparate(GLenum face, GLuint mask) {
     glStencilMaskSeparate(face, mask);
 }
 
+constexpr GLuint BATCH_ID_LOCATION = 15; // see draw batching below
+
+// Points the vertex program's attributes at the uploaded streams. With
+// id_buffer, also the per-vertex draw number of a batch (BATCH_ID_LOCATION).
+uint32_t enabled_attribs;
+void bind_vertex_attributes(const VertexProgram &vp, const bool *has_stream, const GLuint *stream_buffer,
+    const size_t *stream_offset, GLuint id_buffer, size_t id_offset) {
+    uint32_t now_enabled = 0;
+    for (const SceGxmVertexAttribute &a : vp.attributes) {
+        auto info_it = vp.attribute_infos.find(a.regIndex);
+        if (info_it == vp.attribute_infos.end() || a.streamIndex >= vp.streams.size() || !has_stream[a.streamIndex])
+            continue;
+        const shader::usse::AttributeInformation &info = info_it->second;
+        const SceGxmVertexStream &stream = vp.streams[a.streamIndex];
+        const SceGxmAttributeFormat format = static_cast<SceGxmAttributeFormat>(a.format);
+        GLenum type = attribute_type(format);
+        bool integral = false;
+        uint32_t components = a.componentCount;
+        uint32_t array_size = 1, element_size = 0;
+        if (info.regformat) {
+            components = info.component_count;
+            switch (info.gxm_type) {
+            case SCE_GXM_PARAMETER_TYPE_U8:
+            case SCE_GXM_PARAMETER_TYPE_S8:
+            case SCE_GXM_PARAMETER_TYPE_C10:
+                type = GL_UNSIGNED_BYTE;
+                break;
+            case SCE_GXM_PARAMETER_TYPE_U16:
+            case SCE_GXM_PARAMETER_TYPE_S16:
+            case SCE_GXM_PARAMETER_TYPE_F16:
+                type = GL_UNSIGNED_SHORT;
+                break;
+            default:
+                type = GL_UNSIGNED_INT;
+                break;
+            }
+            integral = true;
+            if (info.gxm_type == SCE_GXM_PARAMETER_TYPE_C10)
+                components = (components * 10 + 7) / 8;
+            if (components > 4) {
+                array_size = (components + 3) / 4;
+                element_size = 4 * gxm::attribute_format_size(format);
+                components = 4;
+            }
+        } else {
+            switch (info.gxm_type) {
+            case SCE_GXM_PARAMETER_TYPE_U8:
+            case SCE_GXM_PARAMETER_TYPE_S8:
+            case SCE_GXM_PARAMETER_TYPE_U16:
+            case SCE_GXM_PARAMETER_TYPE_S16:
+            case SCE_GXM_PARAMETER_TYPE_U32:
+            case SCE_GXM_PARAMETER_TYPE_S32:
+                integral = true;
+                break;
+            default:
+                break;
+            }
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, stream_buffer[a.streamIndex]);
+        for (uint32_t i = 0; i < array_size; i++) {
+            const GLuint location = info.location + i;
+            const void *offset = reinterpret_cast<const void *>(stream_offset[a.streamIndex] + a.offset + i * element_size);
+            if (integral || format == SCE_GXM_ATTRIBUTE_FORMAT_UNTYPED)
+                glVertexAttribIPointer(location, static_cast<GLint>(components), type, stream.stride, offset);
+            else
+                glVertexAttribPointer(location, static_cast<GLint>(components), type,
+                    attribute_normalized(format) ? GL_TRUE : GL_FALSE, stream.stride, offset);
+            glEnableVertexAttribArray(location);
+            if (location < 32)
+                now_enabled |= 1u << location;
+        }
+    }
+    if (id_buffer) {
+        glBindBuffer(GL_ARRAY_BUFFER, id_buffer);
+        glVertexAttribPointer(BATCH_ID_LOCATION, 1, GL_FLOAT, GL_FALSE, 4, reinterpret_cast<const void *>(id_offset));
+        glEnableVertexAttribArray(BATCH_ID_LOCATION);
+        now_enabled |= 1u << BATCH_ID_LOCATION;
+    }
+    for (GLuint i = 0; i < 32; i++) {
+        if ((enabled_attribs & ~now_enabled) & (1u << i))
+            glDisableVertexAttribArray(i);
+    }
+    enabled_attribs = now_enabled;
+}
+
+
+// ---- draw batching ----------------------------------------------------------
+// The game draws its 2D characters as hundreds of small sprite draws a frame
+// (~600 at character select), and each GL draw costs the O30S ~0.2 ms of
+// CPU. Consecutive draws that differ only in their vertex data and vertex
+// uniforms are merged into one GL draw: the vertex shader gets an array of
+// each draw's uniforms and a per-vertex draw number (BATCH_ID_LOCATION).
+// DCRT_BATCH=0 turns it off.
+const bool g_batch_on = !std::getenv("DCRT_BATCH") || env_flag("DCRT_BATCH");
+uint32_t g_batched_draws, g_batch_flushes; // since the last stats line
+
+struct Batch {
+    bool open = false;
+    std::vector<uint8_t> key;
+    VertexProgram *vp = nullptr;
+    uint32_t vecs = 0;      // vec4s of vertex uniforms per draw
+    uint32_t max_draws = 0; // fits the uniform array
+    uint32_t draws = 0;
+    uint32_t vertices = 0;
+    std::vector<uint8_t> uniforms;
+    std::vector<uint8_t> streams[SCE_GXM_MAX_VERTEX_STREAMS];
+    bool has_stream[SCE_GXM_MAX_VERTEX_STREAMS] = {};
+    std::vector<float> ids;
+    std::vector<uint32_t> indices;
+};
+Batch g_batch;
+std::vector<uint8_t> g_batch_blob;
+
+// The shader with vertexData.buffer0 turned into an array over the batch.
+GLuint vertex_shader_batched(VertexProgram &vp) {
+    if (vp.batch_shader || vp.batch_failed)
+        return vp.batch_shader;
+    vp.batch_failed = true;
+    DcShaderHints hints{};
+    hints.attributes = reinterpret_cast<const DcVertexAttribute *>(vp.attributes.data());
+    hints.attribute_count = static_cast<unsigned>(vp.attributes.size());
+    std::string src = translate(vp.program, hints, "vert");
+    std::smatch m;
+    static const std::regex block(R"(uniform vertexDataType\s*\{\s*vec4 buffer0\[(\d+)\];\s*\} vertexData;)");
+    if (src.empty() || !std::regex_search(src, m, block) || src.find("location = 15)") != std::string::npos)
+        return 0;
+    const uint32_t n = static_cast<uint32_t>(std::stoul(m[1].str()));
+    if (!n)
+        return 0;
+    const uint32_t k = std::min<uint32_t>(128, 16384u / (16u * n));
+    if (k < 2)
+        return 0;
+    src = m.prefix().str() + "uniform vertexDataType\n{\n    vec4 buffer0[" + std::to_string(n * k)
+        + "];\n} vertexData;\nlayout(location = 15) in float dc_id;\nint dc_base;" + m.suffix().str();
+    src = std::regex_replace(src, std::regex(R"(vertexData\.buffer0\[)"), "vertexData.buffer0[dc_base + ");
+    const size_t main_at = src.find("void main()");
+    const size_t brace = main_at == std::string::npos ? main_at : src.find('{', main_at);
+    if (brace == std::string::npos)
+        return 0;
+    src.insert(brace + 1, "\n    dc_base = int(dc_id + 0.5) * " + std::to_string(n) + ";");
+    vp.batch_shader = compile(GL_VERTEX_SHADER, src, "batched vertex");
+    if (vp.batch_shader) {
+        vp.batch_failed = false;
+        vp.batch_vecs = n;
+        vp.batch_max = k;
+        GXM_LOG("vert_%08x: batched version, %u uniform vec4s, up to %u draws\n", vp.program->binary_guid, n, k);
+    }
+    return vp.batch_shader;
+}
+
+// Draws that can join a batch: default uniform buffer only, no instanced
+// streams, triangles or fans.
+bool batchable(const VertexProgram &vp, SceGxmPrimitiveType prim) {
+    if (!g_batch_on || vp.batch_failed)
+        return false;
+    if (prim != SCE_GXM_PRIMITIVE_TRIANGLES && prim != SCE_GXM_PRIMITIVE_TRIANGLE_FAN)
+        return false;
+    const uint32_t def = SCE_GXM_DEFAULT_UNIFORM_BUFFER_CONTAINER_INDEX;
+    if (!vp.uniforms.total || vp.uniforms.offsets[def] != 0 || align(vp.uniforms.sizes[def], 4u) != vp.uniforms.total)
+        return false;
+    for (const SceGxmVertexStream &st : vp.streams)
+        if (gxm::is_stream_instancing(static_cast<SceGxmIndexSource>(st.indexSource)))
+            return false;
+    return true;
+}
+
+// Everything that must be equal for two draws to share a GL draw.
+void batch_key(const Context *ctx, const FragmentProgram &fp, SceGxmPrimitiveType prim, std::vector<uint8_t> &key) {
+    key.clear();
+    auto add = [&](const void *p, size_t n) {
+        const uint8_t *b = static_cast<const uint8_t *>(p);
+        key.insert(key.end(), b, b + n);
+    };
+    add(&ctx->target, sizeof ctx->target);
+    add(&ctx->vertex_program, sizeof ctx->vertex_program);
+    add(&ctx->fragment_program, sizeof ctx->fragment_program);
+    add(&ctx->cull_mode, static_cast<size_t>(reinterpret_cast<const uint8_t *>(&ctx->in_scene)
+        - reinterpret_cast<const uint8_t *>(&ctx->cull_mode)));
+    add(&ctx->has_color, sizeof ctx->has_color);
+    add(&ctx->color, sizeof ctx->color);
+    add(&ctx->has_depth, sizeof ctx->has_depth);
+    add(&ctx->depth, sizeof ctx->depth);
+    add(&prim, sizeof prim);
+    for (int i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; i++)
+        if (fp.textures_used[i])
+            add(&ctx->textures[i], sizeof ctx->textures[i]);
+    const uint32_t def = SCE_GXM_DEFAULT_UNIFORM_BUFFER_CONTAINER_INDEX;
+    if (ctx->fragment_default && fp.uniforms.offsets[def] != static_cast<uint32_t>(-1))
+        add(ctx->fragment_default, std::min<size_t>(fp.uniforms.sizes[def] * 4, UNIFORM_BYTES));
+    uint32_t mask = 0;
+    for (size_t i = 0; i < SCE_GXM_MAX_VERTEX_STREAMS; i++)
+        if (ctx->stream_data[i])
+            mask |= 1u << i;
+    add(&mask, sizeof mask);
+}
+
+// Adds one draw's uniforms, vertices and indices to the open batch.
+void batch_append(const Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format, const void *indices,
+    uint32_t index_count) {
+    Batch &b = g_batch;
+    const VertexProgram &vp = *b.vp;
+    const bool u16 = index_format == SCE_GXM_INDEX_FORMAT_U16;
+    auto idx = [&](uint32_t k) -> uint32_t {
+        return u16 ? static_cast<const uint16_t *>(indices)[k] : static_cast<const uint32_t *>(indices)[k];
+    };
+    uint32_t max_index = 0;
+    for (uint32_t k = 0; k < index_count; k++)
+        max_index = std::max(max_index, idx(k));
+    const uint32_t vc = max_index + 1, base = b.vertices, id = b.draws;
+
+    const size_t ubytes = static_cast<size_t>(b.vecs) * 16;
+    const size_t uat = b.uniforms.size();
+    b.uniforms.resize(uat + ubytes, 0);
+    if (ctx->vertex_default)
+        std::memcpy(b.uniforms.data() + uat, ctx->vertex_default,
+            std::min<size_t>(ubytes, vp.uniforms.sizes[SCE_GXM_DEFAULT_UNIFORM_BUFFER_CONTAINER_INDEX] * 4));
+
+    size_t need[SCE_GXM_MAX_VERTEX_STREAMS] = {};
+    for (const SceGxmVertexAttribute &a : vp.attributes) {
+        if (a.streamIndex >= vp.streams.size())
+            continue;
+        const size_t attr_size = gxm::attribute_format_size(static_cast<SceGxmAttributeFormat>(a.format)) * a.componentCount;
+        need[a.streamIndex] = std::max(need[a.streamIndex],
+            a.offset + static_cast<size_t>(max_index) * vp.streams[a.streamIndex].stride + attr_size);
+    }
+    for (size_t i = 0; i < SCE_GXM_MAX_VERTEX_STREAMS && i < vp.streams.size(); i++) {
+        if (!need[i] || !ctx->stream_data[i])
+            continue;
+        b.has_stream[i] = true;
+        const size_t stride = vp.streams[i].stride;
+        std::vector<uint8_t> &st = b.streams[i];
+        const size_t at = static_cast<size_t>(base) * stride;
+        st.resize(std::max(at + std::max(need[i], static_cast<size_t>(vc) * stride), st.size()), 0);
+        std::memcpy(st.data() + at, ctx->stream_data[i], need[i]);
+    }
+    b.ids.insert(b.ids.end(), vc, static_cast<float>(id));
+    if (prim == SCE_GXM_PRIMITIVE_TRIANGLE_FAN) {
+        for (uint32_t k = 1; k + 1 < index_count; k++) {
+            b.indices.push_back(base + idx(0));
+            b.indices.push_back(base + idx(k));
+            b.indices.push_back(base + idx(k + 1));
+        }
+    } else {
+        for (uint32_t k = 0; k < index_count; k++)
+            b.indices.push_back(base + idx(k));
+    }
+    b.vertices += vc;
+    b.draws++;
+}
+
+void pack_upload();
+// Draws the open batch with the GL state its first draw set up.
+void batch_flush() {
+    Batch &b = g_batch;
+    if (!b.open)
+        return;
+    b.open = false;
+    if (b.draws && !b.indices.empty()) {
+        ProfTimer pt(PROF_GL_DRAW);
+        pack_upload(); // the first draw's fragment uniforms
+        std::vector<uint8_t> &blob = g_batch_blob;
+        blob.clear();
+        auto put = [&](const void *p, size_t n, size_t al) {
+            const size_t at = align(blob.size(), al);
+            blob.resize(at + std::max<size_t>(n, 4), 0);
+            if (n)
+                std::memcpy(blob.data() + at, p, n);
+            return at;
+        };
+        // The bound range must cover the whole uniform array of the shader.
+        const size_t u_size = static_cast<size_t>(b.vecs) * 16 * b.max_draws;
+        b.uniforms.resize(std::max(b.uniforms.size(), u_size), 0);
+        const size_t u_at = put(b.uniforms.data(), b.uniforms.size(), static_cast<size_t>(std::max(g_ubo_align, 16)));
+        size_t s_at[SCE_GXM_MAX_VERTEX_STREAMS] = {};
+        GLuint s_buf[SCE_GXM_MAX_VERTEX_STREAMS] = {};
+        for (size_t i = 0; i < SCE_GXM_MAX_VERTEX_STREAMS; i++)
+            if (b.has_stream[i])
+                s_at[i] = put(b.streams[i].data(), b.streams[i].size(), 16);
+        const size_t id_at = put(b.ids.data(), b.ids.size() * 4, 16);
+        const size_t i_at = put(b.indices.data(), b.indices.size() * 4, 16);
+        const GLuint buf = g_vertex_ring.take_buffer();
+        glBindBuffer(GL_ARRAY_BUFFER, buf);
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(blob.size()), blob.data(), GL_STREAM_DRAW);
+        g_vertex_ring.retire(buf);
+        for (size_t i = 0; i < SCE_GXM_MAX_VERTEX_STREAMS; i++)
+            s_buf[i] = buf;
+        glBindBufferRange(GL_UNIFORM_BUFFER, 0, buf, static_cast<GLintptr>(u_at), static_cast<GLsizeiptr>(u_size));
+        bind_vertex_attributes(*b.vp, b.has_stream, s_buf, s_at, buf, id_at);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buf);
+        glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(b.indices.size()), GL_UNSIGNED_INT,
+            reinterpret_cast<const void *>(i_at));
+        g_batched_draws += b.draws;
+        g_batch_flushes++;
+    }
+    b.draws = b.vertices = 0;
+    b.uniforms.clear();
+    b.ids.clear();
+    b.indices.clear();
+    for (size_t i = 0; i < SCE_GXM_MAX_VERTEX_STREAMS; i++) {
+        b.streams[i].clear();
+        b.has_stream[i] = false;
+    }
+}
+
 int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format, const void *indices,
     uint32_t index_count) {
     if (!ctx || !indices)
@@ -1256,8 +1563,25 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
 
     VertexProgram &vp = *ctx->vertex_program;
     FragmentProgram &fp = *ctx->fragment_program;
+    bool batch_ok = batchable(vp, prim);
+    static std::vector<uint8_t> key;
+    if (batch_ok) {
+        batch_key(ctx, fp, prim, key);
+        Batch &b = g_batch;
+        if (b.open && b.vp == &vp && b.draws < b.max_draws && b.vertices + index_count < (1u << 20) && key == b.key) {
+            ProfTimer pt(PROF_BATCH);
+            batch_append(ctx, prim, index_format, indices, index_count);
+            g_draws++;
+            return 0;
+        }
+    }
+    batch_flush();
     auto pt_mark = std::chrono::steady_clock::now();
-    GLuint vs = vertex_shader(vp);
+    GLuint vs = batch_ok ? vertex_shader_batched(vp) : 0;
+    if (!vs) {
+        batch_ok = false;
+        vs = vertex_shader(vp);
+    }
     GLuint fs = fragment_shader(fp, *ctx);
     // DCRT_SIMPLE_FS=1|2 / DCRT_SIMPLE_VS=1 (debugging): draw the textured
     // draws with minimal hand-written shaders, to tell a fault in the
@@ -1321,7 +1645,8 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
         const size_t at = g_uniform_ring.push(staging.data(), staging.size(), static_cast<size_t>(g_ubo_align));
         bind_ubo(binding, g_uniform_ring.last, at, staging.size());
     };
-    upload_uniforms(vp.uniforms, ctx->vertex_default, 0);
+    if (!batch_ok)
+        upload_uniforms(vp.uniforms, ctx->vertex_default, 0);
     upload_uniforms(fp.uniforms, ctx->fragment_default, 1);
 
     // Viewport and the per-draw render information.
@@ -1461,6 +1786,18 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
 
     // Vertex streams: copy what the indices reach.
     prof_mark(PROF_STATE, pt_mark); // blending and textures
+    if (batch_ok) {
+        // The GL state is set; the vertices and the draw come at the flush.
+        Batch &b = g_batch;
+        b.open = true;
+        b.key = key;
+        b.vp = &vp;
+        b.vecs = vp.batch_vecs;
+        b.max_draws = vp.batch_max;
+        batch_append(ctx, prim, index_format, indices, index_count);
+        g_draws++;
+        return 0;
+    }
     uint32_t max_index = 0;
     if (index_format == SCE_GXM_INDEX_FORMAT_U16) {
         const uint16_t *idx = static_cast<const uint16_t *>(indices);
@@ -1488,77 +1825,12 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
         }
     }
 
-    static uint32_t enabled_attribs;
-    uint32_t now_enabled = 0;
-    for (const SceGxmVertexAttribute &a : vp.attributes) {
-        auto info_it = vp.attribute_infos.find(a.regIndex);
-        if (info_it == vp.attribute_infos.end() || a.streamIndex >= vp.streams.size() || !ctx->stream_data[a.streamIndex])
-            continue;
-        const shader::usse::AttributeInformation &info = info_it->second;
-        const SceGxmVertexStream &stream = vp.streams[a.streamIndex];
-        const SceGxmAttributeFormat format = static_cast<SceGxmAttributeFormat>(a.format);
-        GLenum type = attribute_type(format);
-        bool integral = false;
-        uint32_t components = a.componentCount;
-        uint32_t array_size = 1, element_size = 0;
-        if (info.regformat) {
-            components = info.component_count;
-            switch (info.gxm_type) {
-            case SCE_GXM_PARAMETER_TYPE_U8:
-            case SCE_GXM_PARAMETER_TYPE_S8:
-            case SCE_GXM_PARAMETER_TYPE_C10:
-                type = GL_UNSIGNED_BYTE;
-                break;
-            case SCE_GXM_PARAMETER_TYPE_U16:
-            case SCE_GXM_PARAMETER_TYPE_S16:
-            case SCE_GXM_PARAMETER_TYPE_F16:
-                type = GL_UNSIGNED_SHORT;
-                break;
-            default:
-                type = GL_UNSIGNED_INT;
-                break;
-            }
-            integral = true;
-            if (info.gxm_type == SCE_GXM_PARAMETER_TYPE_C10)
-                components = (components * 10 + 7) / 8;
-            if (components > 4) {
-                array_size = (components + 3) / 4;
-                element_size = 4 * gxm::attribute_format_size(format);
-                components = 4;
-            }
-        } else {
-            switch (info.gxm_type) {
-            case SCE_GXM_PARAMETER_TYPE_U8:
-            case SCE_GXM_PARAMETER_TYPE_S8:
-            case SCE_GXM_PARAMETER_TYPE_U16:
-            case SCE_GXM_PARAMETER_TYPE_S16:
-            case SCE_GXM_PARAMETER_TYPE_U32:
-            case SCE_GXM_PARAMETER_TYPE_S32:
-                integral = true;
-                break;
-            default:
-                break;
-            }
-        }
-        glBindBuffer(GL_ARRAY_BUFFER, stream_buffer[a.streamIndex]);
-        for (uint32_t i = 0; i < array_size; i++) {
-            const GLuint location = info.location + i;
-            const void *offset = reinterpret_cast<const void *>(stream_offset[a.streamIndex] + a.offset + i * element_size);
-            if (integral || format == SCE_GXM_ATTRIBUTE_FORMAT_UNTYPED)
-                glVertexAttribIPointer(location, static_cast<GLint>(components), type, stream.stride, offset);
-            else
-                glVertexAttribPointer(location, static_cast<GLint>(components), type,
-                    attribute_normalized(format) ? GL_TRUE : GL_FALSE, stream.stride, offset);
-            glEnableVertexAttribArray(location);
-            if (location < 32)
-                now_enabled |= 1u << location;
-        }
+    {
+        bool has_stream[SCE_GXM_MAX_VERTEX_STREAMS];
+        for (size_t i = 0; i < SCE_GXM_MAX_VERTEX_STREAMS; i++)
+            has_stream[i] = ctx->stream_data[i] != nullptr;
+        bind_vertex_attributes(vp, has_stream, stream_buffer, stream_offset, 0, 0);
     }
-    for (GLuint i = 0; i < 32; i++) {
-        if ((enabled_attribs & ~now_enabled) & (1u << i))
-            glDisableVertexAttribArray(i);
-    }
-    enabled_attribs = now_enabled;
     prof_mark(PROF_ATTRIBS, pt_mark);
 
     // DCRT_DRAW_DUMP=N logs the inputs of the first N draws: attribute
@@ -2150,6 +2422,7 @@ static int hle_sceGxmDepthStencilSurfaceInit(DepthStencilSurface *surface, uint3
 
 static int hle_sceGxmBeginScene(Context *ctx, uint32_t flags, const RenderTarget *rt, const SceGxmValidRegion *valid,
     void *vertex_sync, void *fragment_sync, const ColorSurface *color, const DepthStencilSurface *depth) {
+    batch_flush();
     if (!ctx || !rt)
         return ERR_INVALID_POINTER;
     if (ctx->in_scene)
@@ -2205,6 +2478,7 @@ static int hle_sceGxmBeginScene(Context *ctx, uint32_t flags, const RenderTarget
 }
 
 static int hle_sceGxmEndScene(Context *ctx, const Notification *vertex_notify, const Notification *fragment_notify) {
+    batch_flush();
     if (!ctx)
         return ERR_INVALID_POINTER;
     if (!ctx->in_scene)
@@ -2318,6 +2592,7 @@ static void hle_ignore_state(Context *, uint32_t) {}
 // The swap callback runs on the display queue thread on the Vita once the
 // GPU is done. Drawing is already finished when this is called.
 static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, const void *data) {
+    batch_flush();
     // DCRT_SLOW_FRAME=ms (debugging): sleep that long every frame, to tell
     // game-timing problems from GPU ones.
     static const long slow_ms = std::getenv("DCRT_SLOW_FRAME") ? std::atol(std::getenv("DCRT_SLOW_FRAME")) : 0;
@@ -2351,12 +2626,17 @@ static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, co
             const double f = 1e-6 / 60.0; // ns per 60 frames -> ms per frame
             const double frame_ms = secs * 1000.0 / 60.0;
             const double gl = (g_prof[PROF_DRAW] + g_prof[PROF_END_SCENE] + g_prof[PROF_PRESENT]) * f;
+            if (g_batch_flushes)
+                GXM_LOG("frame %u batching: %.0f draws a frame merged into %.0f GL draws\n", g_frame,
+                    g_batched_draws / 60.0, g_batch_flushes / 60.0);
+            g_batched_draws = g_batch_flushes = 0;
             GXM_LOG("frame %u time: %.1f ms/frame = draws %.1f (textures %.1f: hash %.1f, upload %.1f; shaders %.1f;"
                     " upload+glDrawElements %.1f; program %.1f, uniforms+depth state %.1f, blend+textures %.1f,"
-                    " vertex streams %.1f) + end scene %.1f + present %.1f + game %.1f\n",
+                    " vertex streams %.1f; batch adds %.1f) + end scene %.1f + present %.1f + game %.1f\n",
                 g_frame, frame_ms, g_prof[PROF_DRAW] * f, g_prof[PROF_TEX_BIND] * f, g_prof[PROF_TEX_HASH] * f,
                 g_prof[PROF_TEX_UPLOAD] * f, g_prof[PROF_SHADER] * f, g_prof[PROF_GL_DRAW] * f,
-                g_prof[PROF_PROGRAM] * f, g_prof[PROF_UNIFORMS] * f, g_prof[PROF_STATE] * f, g_prof[PROF_ATTRIBS] * f, g_prof[PROF_END_SCENE] * f, g_prof[PROF_PRESENT] * f, frame_ms - gl);
+                g_prof[PROF_PROGRAM] * f, g_prof[PROF_UNIFORMS] * f, g_prof[PROF_STATE] * f, g_prof[PROF_ATTRIBS] * f,
+                g_prof[PROF_BATCH] * f, g_prof[PROF_END_SCENE] * f, g_prof[PROF_PRESENT] * f, frame_ms - gl);
         }
         std::memset(g_prof, 0, sizeof g_prof);
         g_scenes = g_draws = 0;
@@ -2367,6 +2647,7 @@ static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, co
 }
 
 int gxm_present_surface(const void *base, uint32_t width, uint32_t height) {
+    batch_flush();
     ProfTimer pt(PROF_PRESENT);
     if (g_frame <= 2 || g_frame % 300 == 0) {
         char when[32];
