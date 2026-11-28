@@ -5,6 +5,7 @@
  * decoding replaces this in phase 4.
  */
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -38,9 +39,16 @@ VOICEDEF(sceNgsVoiceDefGetDistortionBuss, 5)
 
 static int hle_ok(void) { return 0; }
 
+/* SceNgsSystemInitParams: nMaxRacks, nMaxVoices, nGranularity, nSampleRate,
+ * nMaxModules. */
 static int hle_sceNgsSystemGetRequiredMemorySize(const void *params,
                                                  uint32_t *size)
 {
+    if (params) {
+        const int32_t *p = params;
+        fprintf(stderr, "[dcrt] ngs: system params racks %d voices %d granularity %d rate %d modules %d\n",
+                p[0], p[1], p[2], p[3], p[4]);
+    }
     *size = 64 * 1024;
     return 0;
 }
