@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 #include <string.h>
 
 #include <GLES2/gl2.h>
@@ -300,8 +301,14 @@ static void pump(void)
 {
     SDL_Event e;
     while (p_SDL_PollEvent(&e)) {
-        if (e.type == SDL_QUIT)
-            exit(0);
+        if (e.type == SDL_QUIT) {
+            /* Quit at once: exit() ran library destructors while the game's
+             * threads (audio, render) were still going, which hung or
+             * crashed at shutdown. */
+            fprintf(stderr, "[dcrt] video: quit requested\n");
+            fflush(NULL);
+            _exit(0);
+        }
         if (e.type == SDL_CONTROLLERDEVICEADDED && !g_pad)
             g_pad = p_SDL_GameControllerOpen(e.cdevice.which);
     }
