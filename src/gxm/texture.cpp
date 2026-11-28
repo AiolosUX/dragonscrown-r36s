@@ -5,6 +5,7 @@
 // texture_formats.cpp); the format choice is reworked for GLES, which has no
 // 16-bit normalized, BGRA or RGTC/BPTC formats in core.
 #include "texture.h"
+#include "../video.h"
 
 #include <algorithm>
 #include <bit>
@@ -13,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include <gxm/functions.h>
@@ -322,8 +324,11 @@ static void decode_bc_swizzled(uint8_t *dest, const uint8_t *src, uint32_t width
         ty[y] = spread(y & (min - 1)) | (bcy > bcx ? (y >> k) << (2 * k) : 0);
     uint32_t *out = reinterpret_cast<uint32_t *>(dest);
     const uint32_t ow = half ? width / 2 : width;
+    // Large pictures are split by block rows over the CPU's cores (the
+    // O30S has four slow ones; one took about 160 ms for a 2048x2048).
+    auto rows = [&](uint32_t by0, uint32_t by1) {
     uint32_t px[16];
-    for (uint32_t by = 0; by < bcy; by++) {
+    for (uint32_t by = by0; by < by1; by++) {
         for (uint32_t bx = 0; bx < bcx; bx++) {
             bc_block(src + static_cast<size_t>(tx[bx] | ty[by]) * bs, fmt, px);
             if (!half) {
@@ -343,6 +348,19 @@ static void decode_bc_swizzled(uint8_t *dest, const uint8_t *src, uint32_t width
                     }
             }
         }
+    }
+    };
+    static const unsigned cores = std::max(1u, std::min(4u, std::thread::hardware_concurrency()));
+    if (cores > 1 && static_cast<uint64_t>(bcx) * bcy >= 16384) {
+        std::thread workers[3];
+        const uint32_t step = (bcy + cores - 1) / cores;
+        for (unsigned t = 1; t < cores; t++)
+            workers[t - 1] = std::thread(rows, std::min(bcy, t * step), std::min(bcy, (t + 1) * step));
+        rows(0, std::min(bcy, step));
+        for (unsigned t = 1; t < cores; t++)
+            workers[t - 1].join();
+    } else {
+        rows(0, bcy);
     }
 }
 
@@ -514,11 +532,17 @@ bool upload_texture(const SceGxmTexture &gxm_texture) {
             break;
         }
 
-        // Fused BC1-3 decode; DCRT_TEX_HALF=N (default 2048, 0 off) halves
+        // Fused BC1-3 decode; DCRT_TEX_HALF=N (default by screen size, 0 off) halves
         // single-level textures whose larger side is at least N.
         static const uint32_t half_from = [] {
             const char *v = std::getenv("DCRT_TEX_HALF");
-            return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 2048u;
+            if (v)
+                return static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+            // By screen: below the Vita's 960x544 (640x480, 720x720) the
+            // 1024s are halved too; on larger screens only the 2048s.
+            int w = 0, h = 0;
+            video_window_size(&w, &h);
+            return (w && h && (w < 960 || h < 544)) ? 1024u : 2048u;
         }();
         const int bc_fmt = base_format == SCE_GXM_TEXTURE_BASE_FORMAT_UBC1 ? 1
             : base_format == SCE_GXM_TEXTURE_BASE_FORMAT_UBC2 ? 2
