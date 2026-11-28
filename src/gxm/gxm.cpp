@@ -11,6 +11,9 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unordered_set>
 #include "gxm.h"
 
 #include <algorithm>
@@ -822,7 +825,138 @@ std::string ssbo_to_ubo(const std::string &src) {
     return std::regex_replace(src, ssbo, "layout(binding = $1, std140) uniform ");
 }
 
+// ---- shader cache ------------------------------------------------------------
+// Building shaders the first time they are used stalls the opening logos
+// (about 12 fps). Two caches on disk make later boots skip that work: the
+// translated GLSL of each GXM program, and the driver's linked program
+// binaries. Shaders whose program binary is cached are not compiled at all;
+// compile() hands out handles and link_program() loads the binary.
+// DCRT_SHADER_CACHE=<dir> picks the folder (default "shadercache" in the
+// working directory), DCRT_SHADER_CACHE=0 turns it off.
+constexpr uint64_t SHADER_CACHE_VERSION = 1; // bump when the translator's output changes
+
+uint64_t fnv(const void *p, size_t n, uint64_t h = 1469598103934665603ull) {
+    const uint8_t *b = static_cast<const uint8_t *>(p);
+    for (size_t i = 0; i < n; i++)
+        h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
+
+struct ShaderCache {
+    bool init = false, on = false, binaries = false;
+    std::string dir;
+    uint64_t driver = 0;
+    std::unordered_set<uint64_t> good; // sources with a cached program binary
+    uint32_t loaded = 0, saved = 0, glsl_hits = 0;
+};
+ShaderCache g_sc;
+
+std::string hex16(uint64_t v) {
+    char b[17];
+    std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(v));
+    return b;
+}
+
+ShaderCache &shader_cache() {
+    ShaderCache &c = g_sc;
+    if (c.init)
+        return c;
+    c.init = true;
+    const char *e = std::getenv("DCRT_SHADER_CACHE");
+    if (e && (!std::strcmp(e, "0") || !*e))
+        return c;
+    c.dir = e ? e : "shadercache";
+    mkdir(c.dir.c_str(), 0755);
+    struct stat st;
+    if (stat(c.dir.c_str(), &st) || !S_ISDIR(st.st_mode)) {
+        GXM_LOG("shader cache: cannot use %s\n", c.dir.c_str());
+        return c;
+    }
+    c.on = true;
+    GLint formats = 0;
+    glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &formats);
+    c.binaries = formats > 0;
+    std::string drv;
+    for (GLenum n : {GL_VENDOR, GL_RENDERER, GL_VERSION}) {
+        const char *v = reinterpret_cast<const char *>(glGetString(n));
+        drv += v ? v : "?";
+        drv += '|';
+    }
+    c.driver = fnv(drv.data(), drv.size());
+    // Program binary files: p_<driver>_<vertex source>_<fragment source>.bin
+    const std::string pre = "p_" + hex16(c.driver) + "_";
+    if (DIR *d = opendir(c.dir.c_str())) {
+        while (dirent *de = readdir(d)) {
+            const std::string n = de->d_name;
+            if (n.size() == pre.size() + 16 + 1 + 16 + 4 && !n.compare(0, pre.size(), pre)) {
+                c.good.insert(std::strtoull(n.substr(pre.size(), 16).c_str(), nullptr, 16));
+                c.good.insert(std::strtoull(n.substr(pre.size() + 17, 16).c_str(), nullptr, 16));
+            }
+        }
+        closedir(d);
+    }
+    GXM_LOG("shader cache: %s, %zu cached shaders, program binaries %s\n", c.dir.c_str(), c.good.size(),
+        c.binaries ? "on" : "not offered by the driver");
+    return c;
+}
+
+bool read_file(const std::string &path, std::string &out) {
+    FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f)
+        return false;
+    out.clear();
+    char buf[65536];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0)
+        out.append(buf, n);
+    std::fclose(f);
+    return true;
+}
+
+void write_file(const std::string &path, const void *data, size_t n) {
+    const std::string tmp = path + ".tmp";
+    FILE *f = std::fopen(tmp.c_str(), "wb");
+    if (!f)
+        return;
+    const bool ok = std::fwrite(data, 1, n, f) == n;
+    if (std::fclose(f) == 0 && ok)
+        std::rename(tmp.c_str(), path.c_str());
+    else
+        std::remove(tmp.c_str());
+}
+
+// What compile() returns: a handle into this table (1-based). The GL shader
+// is only created when a program has to be linked from source.
+struct ShaderSrc {
+    GLenum type;
+    std::string src, what;
+    uint64_t hash;
+    GLuint gl = 0;
+    bool failed = false;
+};
+std::vector<ShaderSrc> g_shader_src;
+
+GLuint compile_now(GLenum type, const std::string &src, const char *what);
+
+GLuint real_shader(ShaderSrc &e) {
+    if (!e.gl && !e.failed) {
+        e.gl = compile_now(e.type, e.src, e.what.c_str());
+        e.failed = !e.gl;
+    }
+    return e.gl;
+}
+
 GLuint compile(GLenum type, const std::string &src, const char *what) {
+    ShaderSrc e{type, src, what, fnv(src.data(), src.size(), fnv(&type, sizeof type)), 0, false};
+    ShaderCache &c = shader_cache();
+    if (!(c.on && c.binaries && c.good.count(e.hash)) && !real_shader(e))
+        return 0;
+    g_shader_src.push_back(std::move(e));
+    return static_cast<GLuint>(g_shader_src.size());
+}
+
+GLuint compile_now(GLenum type, const std::string &src, const char *what) {
+    ProfTimer pt(PROF_SHADER);
     GLuint s = glCreateShader(type);
     const char *text = src.c_str();
     glShaderSource(s, 1, &text, nullptr);
@@ -844,6 +978,27 @@ GLuint compile(GLenum type, const std::string &src, const char *what) {
 std::string translate(const SceGxmProgram *program, const DcShaderHints &hints, const char *what) {
     char name[64];
     std::snprintf(name, sizeof(name), "%s_%08x", what, program->binary_guid);
+    ShaderCache &c = shader_cache();
+    std::string path;
+    if (c.on) {
+        uint64_t h = fnv(&SHADER_CACHE_VERSION, sizeof SHADER_CACHE_VERSION);
+        h = fnv(program, program->size, h);
+        DcShaderHints flat = hints;
+        flat.attributes = nullptr;
+        h = fnv(&flat, sizeof flat, h);
+        if (hints.attributes)
+            h = fnv(hints.attributes, sizeof(DcVertexAttribute) * hints.attribute_count, h);
+        h = fnv(what, std::strlen(what), h);
+        path = c.dir + "/t_" + hex16(h) + ".glsl";
+        std::string cached;
+        if (read_file(path, cached) && !cached.empty()) {
+            c.glsl_hits++;
+            if (env_flag("DCRT_SHADER_DUMP"))
+                std::fprintf(stderr, "---- %s (cached)\n%s\n", name, cached.c_str());
+            return cached;
+        }
+    }
+    ProfTimer pt(PROF_SHADER);
     char *glsl = dc_gxp_to_glsl(program, name, &hints);
     if (!glsl) {
         GXM_LOG("%s could not be translated\n", name);
@@ -851,6 +1006,8 @@ std::string translate(const SceGxmProgram *program, const DcShaderHints &hints, 
     }
     std::string out = ssbo_to_ubo(glsl);
     std::free(glsl);
+    if (!path.empty())
+        write_file(path, out.data(), out.size());
     if (env_flag("DCRT_SHADER_DUMP"))
         std::fprintf(stderr, "---- %s\n%s\n", name, out.c_str());
     return out;
@@ -1023,7 +1180,6 @@ GLuint fragment_shader(FragmentProgram &fp, const Context &ctx, bool multi = fal
     auto it = fp.shaders.find(key);
     if (it != fp.shaders.end())
         return it->second;
-    ProfTimer pt(PROF_SHADER);
     std::string src = translate(fp.program, hints, "frag");
     // Debugging rewrites of the translated fragment shader, to find what in
     // the textured shaders trips the Mali DATA_INVALID_FAULT:
@@ -1081,17 +1237,66 @@ GLuint link_program(GLuint vs, GLuint fs) {
     auto it = g_programs.find(key);
     if (it != g_programs.end())
         return it->second;
-    GLuint p = glCreateProgram();
-    glAttachShader(p, vs);
-    glAttachShader(p, fs);
-    glLinkProgram(p);
+    if (!vs || !fs || vs > g_shader_src.size() || fs > g_shader_src.size())
+        return 0;
+    ProfTimer pt(PROF_SHADER);
+    ShaderSrc &v = g_shader_src[vs - 1], &f = g_shader_src[fs - 1];
+    ShaderCache &c = shader_cache();
+    std::string path;
     GLint ok = 0;
+    GLuint p = 0;
+    if (c.on && c.binaries) {
+        path = c.dir + "/p_" + hex16(c.driver) + "_" + hex16(v.hash) + "_" + hex16(f.hash) + ".bin";
+        std::string bin;
+        if (read_file(path, bin) && bin.size() > 4) {
+            uint32_t format;
+            std::memcpy(&format, bin.data(), 4);
+            p = glCreateProgram();
+            glProgramBinary(p, format, bin.data() + 4, static_cast<GLsizei>(bin.size() - 4));
+            glGetProgramiv(p, GL_LINK_STATUS, &ok);
+            if (ok) {
+                c.loaded++;
+                g_programs.emplace(key, p);
+                return p;
+            }
+            glDeleteProgram(p);
+            std::remove(path.c_str());
+        }
+    }
+    const GLuint rv = real_shader(v), rf = real_shader(f);
+    if (!rv || !rf) {
+        g_programs.emplace(key, 0);
+        return 0;
+    }
+    p = glCreateProgram();
+    if (!path.empty())
+        glProgramParameteri(p, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+    glAttachShader(p, rv);
+    glAttachShader(p, rf);
+    glLinkProgram(p);
     glGetProgramiv(p, GL_LINK_STATUS, &ok);
     if (!ok) {
         char log[2048];
         glGetProgramInfoLog(p, sizeof(log), nullptr, log);
         GXM_LOG("program did not link: %s\n", log);
         p = 0;
+    } else if (!path.empty()) {
+        GLint len = 0;
+        glGetProgramiv(p, GL_PROGRAM_BINARY_LENGTH, &len);
+        if (len > 0) {
+            std::string bin(static_cast<size_t>(len) + 4, '\0');
+            GLenum format = 0;
+            GLsizei got = 0;
+            glGetProgramBinary(p, len, &got, &format, &bin[4]);
+            if (got > 0) {
+                const uint32_t f32 = format;
+                std::memcpy(&bin[0], &f32, 4);
+                write_file(path, bin.data(), static_cast<size_t>(got) + 4);
+                c.good.insert(v.hash);
+                c.good.insert(f.hash);
+                c.saved++;
+            }
+        }
     }
     g_programs.emplace(key, p);
     return p;
@@ -3055,6 +3260,14 @@ static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, co
                 GXM_LOG("frame %u batching: %.0f draws a frame merged into %.0f GL draws\n", g_frame,
                     g_batched_draws / 60.0, g_batch_flushes / 60.0);
             g_batched_draws = g_batch_flushes = 0;
+            {
+                static uint32_t last_sum = 0;
+                const uint32_t sum = g_sc.loaded + g_sc.saved + g_sc.glsl_hits;
+                if (g_sc.on && sum != last_sum)
+                    GXM_LOG("frame %u shader cache: %u programs loaded, %u saved, %u translations reused\n", g_frame,
+                        g_sc.loaded, g_sc.saved, g_sc.glsl_hits);
+                last_sum = sum;
+            }
             {
                 std::string br;
                 for (int k = 0; k < BRK_N; k++)
