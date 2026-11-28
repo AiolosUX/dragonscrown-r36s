@@ -45,7 +45,7 @@ static uint16_t g_title[128], g_text[MAXLEN + 1];
 static uint32_t g_len, g_max;
 static uint32_t g_prev, g_held_dir;
 static uint64_t g_repeat_at;
-static int g_select_alone;
+static int g_select_alone, g_swallow;
 static uint8_t *g_pic;
 
 static uint64_t now_ms(void)
@@ -204,6 +204,16 @@ static void move(uint32_t dir)
 static int input_hook(uint32_t b, uint8_t lx, uint8_t ly)
 {
     pthread_mutex_lock(&g_lock);
+    /* The button that finished the keyboard (Cross on Done, Start) is kept
+     * from the game until everything is released; otherwise the game saw
+     * Cross still held and picked the message slot again at once. */
+    if (g_swallow) {
+        if (b) {
+            pthread_mutex_unlock(&g_lock);
+            return 1;
+        }
+        g_swallow = 0;
+    }
     if (!g_open || g_state) {
         pthread_mutex_unlock(&g_lock);
         return 0;
@@ -241,6 +251,8 @@ static int input_hook(uint32_t b, uint8_t lx, uint8_t ly)
     if ((g_prev & B_SELECT) && !(b & B_SELECT) && g_select_alone)
         g_state = 2;
     g_prev = b;
+    if (g_state)
+        g_swallow = 1;
     if (changed && !g_state)
         redraw();
     pthread_mutex_unlock(&g_lock);

@@ -10,6 +10,7 @@
 #include <bit>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -246,6 +247,105 @@ static void unswizzle_fast(uint8_t *dest, const uint8_t *src, uint32_t width, ui
     }
 }
 
+// BC1-3 decoding fused with the block unswizzle, writing RGBA8 straight to
+// the output (Vita3K resolves the Z-order into a copy first, then decodes
+// through a 16-texel temporary). With half set, each 4x4 block becomes 2x2
+// averaged texels: the intro's 2048x2048 character art is far larger than a
+// 640x480 screen, and decoding it at full size took 300 ms or more.
+static void bc_block(const uint8_t *b, int fmt, uint32_t px[16]) {
+    const uint8_t *c = fmt == 1 ? b : b + 8;
+    const uint32_t n0 = c[0] | (c[1] << 8), n1 = c[2] | (c[3] << 8);
+    uint32_t r0 = (n0 & 0xF800) >> 8, g0 = (n0 & 0x07E0) >> 3, b0 = (n0 & 0x001F) << 3;
+    uint32_t r1 = (n1 & 0xF800) >> 8, g1 = (n1 & 0x07E0) >> 3, b1 = (n1 & 0x001F) << 3;
+    r0 = (r0 | (r0 >> 5)) & 0xFF; r1 = (r1 | (r1 >> 5)) & 0xFF;
+    g0 = (g0 | (g0 >> 6)) & 0xFF; g1 = (g1 | (g1 >> 6)) & 0xFF;
+    b0 = (b0 | (b0 >> 5)) & 0xFF; b1 = (b1 | (b1 >> 5)) & 0xFF;
+    uint32_t pal[4];
+    pal[0] = 0xFF000000u | (b0 << 16) | (g0 << 8) | r0;
+    pal[1] = 0xFF000000u | (b1 << 16) | (g1 << 8) | r1;
+    if (n0 > n1) {
+        pal[2] = 0xFF000000u | (((2 * b0 + b1 + 1) / 3) << 16) | (((2 * g0 + g1 + 1) / 3) << 8) | ((2 * r0 + r1 + 1) / 3);
+        pal[3] = 0xFF000000u | (((2 * b1 + b0 + 1) / 3) << 16) | (((2 * g1 + g0 + 1) / 3) << 8) | ((2 * r1 + r0 + 1) / 3);
+    } else {
+        pal[2] = 0xFF000000u | (((b0 + b1) / 2) << 16) | (((g0 + g1) / 2) << 8) | ((r0 + r1) / 2);
+        pal[3] = 0;
+    }
+    const uint32_t idx = c[4] | (c[5] << 8) | (c[6] << 16) | (static_cast<uint32_t>(c[7]) << 24);
+    for (int i = 0; i < 16; i++)
+        px[i] = pal[(idx >> (2 * i)) & 3];
+    if (fmt == 2) {
+        for (int i = 0; i < 8; i++) {
+            const uint32_t lo = b[i] & 0x0F, hi = b[i] >> 4;
+            px[2 * i] = (px[2 * i] & 0x00FFFFFF) | ((lo | (lo << 4)) << 24);
+            px[2 * i + 1] = (px[2 * i + 1] & 0x00FFFFFF) | ((hi | (hi << 4)) << 24);
+        }
+    } else if (fmt == 3) {
+        const uint32_t a0 = b[0], a1 = b[1];
+        uint32_t a[8] = { a0, a1 };
+        if (a0 > a1) {
+            for (int k = 1; k <= 6; k++)
+                a[k + 1] = ((7 - k) * a0 + k * a1 + 3) / 7;
+        } else {
+            for (int k = 1; k <= 4; k++)
+                a[k + 1] = ((5 - k) * a0 + k * a1 + 2) / 5;
+            a[6] = 0;
+            a[7] = 255;
+        }
+        const uint64_t bits = b[2] | (b[3] << 8) | (static_cast<uint64_t>(b[4]) << 16) | (static_cast<uint64_t>(b[5]) << 24)
+            | (static_cast<uint64_t>(b[6]) << 32) | (static_cast<uint64_t>(b[7]) << 40);
+        for (int i = 0; i < 16; i++)
+            px[i] = (px[i] & 0x00FFFFFF) | (a[(bits >> (3 * i)) & 7] << 24);
+    }
+}
+
+// width/height: the texture's memory layout in texels (multiples of 4).
+// dest has (width >> half) x (height >> half) RGBA8 texels.
+static void decode_bc_swizzled(uint8_t *dest, const uint8_t *src, uint32_t width, uint32_t height, int fmt, bool half) {
+    const uint32_t bcx = width / 4, bcy = height / 4;
+    if (!bcx || !bcy)
+        return;
+    const uint32_t bs = fmt == 1 ? 8 : 16;
+    const uint32_t min = std::min(bcx, bcy);
+    const uint32_t k = std::bit_width(min) - 1;
+    auto spread = [](uint32_t v) {
+        v &= 0xFFFF;
+        v = (v | (v << 8)) & 0x00FF00FF;
+        v = (v | (v << 4)) & 0x0F0F0F0F;
+        v = (v | (v << 2)) & 0x33333333;
+        v = (v | (v << 1)) & 0x55555555;
+        return v;
+    };
+    std::vector<uint32_t> tx(bcx), ty(bcy);
+    for (uint32_t x = 0; x < bcx; x++)
+        tx[x] = (spread(x & (min - 1)) << 1) | (bcx > bcy ? (x >> k) << (2 * k) : 0);
+    for (uint32_t y = 0; y < bcy; y++)
+        ty[y] = spread(y & (min - 1)) | (bcy > bcx ? (y >> k) << (2 * k) : 0);
+    uint32_t *out = reinterpret_cast<uint32_t *>(dest);
+    const uint32_t ow = half ? width / 2 : width;
+    uint32_t px[16];
+    for (uint32_t by = 0; by < bcy; by++) {
+        for (uint32_t bx = 0; bx < bcx; bx++) {
+            bc_block(src + static_cast<size_t>(tx[bx] | ty[by]) * bs, fmt, px);
+            if (!half) {
+                uint32_t *o = out + static_cast<size_t>(by) * 4 * ow + bx * 4;
+                for (int r = 0; r < 4; r++)
+                    std::memcpy(o + static_cast<size_t>(r) * ow, px + 4 * r, 16);
+            } else {
+                uint32_t *o = out + static_cast<size_t>(by) * 2 * ow + bx * 2;
+                for (int r = 0; r < 2; r++)
+                    for (int c = 0; c < 2; c++) {
+                        const uint32_t p0 = px[8 * r + 2 * c], p1 = px[8 * r + 2 * c + 1];
+                        const uint32_t p2 = px[8 * r + 4 + 2 * c], p3 = px[8 * r + 4 + 2 * c + 1];
+                        uint32_t v = 0;
+                        for (int ch = 0; ch < 32; ch += 8)
+                            v |= ((((p0 >> ch) & 0xFF) + ((p1 >> ch) & 0xFF) + ((p2 >> ch) & 0xFF) + ((p3 >> ch) & 0xFF) + 2) >> 2) << ch;
+                        o[static_cast<size_t>(r) * ow + c] = v;
+                    }
+            }
+        }
+    }
+}
+
 static void palette_to_rgba(uint32_t *dst, const uint8_t *src, uint32_t width, uint32_t height, const uint32_t *palette, bool p4) {
     for (uint32_t y = 0; y < height; ++y) {
         for (uint32_t x = 0; x < width; ++x) {
@@ -414,8 +514,30 @@ bool upload_texture(const SceGxmTexture &gxm_texture) {
             break;
         }
 
+        // Fused BC1-3 decode; DCRT_TEX_HALF=N (default 2048, 0 off) halves
+        // single-level textures whose larger side is at least N.
+        static const uint32_t half_from = [] {
+            const char *v = std::getenv("DCRT_TEX_HALF");
+            return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 2048u;
+        }();
+        const int bc_fmt = base_format == SCE_GXM_TEXTURE_BASE_FORMAT_UBC1 ? 1
+            : base_format == SCE_GXM_TEXTURE_BASE_FORMAT_UBC2 ? 2
+            : base_format == SCE_GXM_TEXTURE_BASE_FORMAT_UBC3 ? 3 : 0;
+        const bool fused = bc_fmt && is_swizzled && !g_s3tc && pixels_per_stride % 4 == 0 && memory_height % 4 == 0;
+        const bool half = fused && half_from && total_mip <= 1 && face_total_count == 1
+            && std::max(width, height) >= half_from && width % 8 == 0 && height % 8 == 0
+            && pixels_per_stride % 8 == 0 && memory_height % 8 == 0;
+        if (fused) {
+            decoded.resize(size_t(pixels_per_stride >> half) * (memory_height >> half) * 4);
+            decode_bc_swizzled(decoded.data(), static_cast<const uint8_t *>(pixels), pixels_per_stride, memory_height,
+                bc_fmt, half);
+            pixels = decoded.data();
+            bpp = 32;
+            upload_format = SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8;
+        }
+
         const uint32_t bytes_per_pixel = (bpp + 7) >> 3;
-        if (texture_type != SCE_GXM_TEXTURE_LINEAR && texture_type != SCE_GXM_TEXTURE_LINEAR_STRIDED && !gxm::is_pvrt_format(base_format)) {
+        if (!fused && texture_type != SCE_GXM_TEXTURE_LINEAR && texture_type != SCE_GXM_TEXTURE_LINEAR_STRIDED && !gxm::is_pvrt_format(base_format)) {
             lineared.resize(size_t(pixels_per_stride) * memory_height * bytes_per_pixel);
             if (is_swizzled && gxm::is_bcn_format(base_format))
                 resolve_z_order_compressed_texture(base_format, lineared.data(), pixels, pixels_per_stride, memory_height);
@@ -444,7 +566,7 @@ bool upload_texture(const SceGxmTexture &gxm_texture) {
                 static_cast<GLsizei>(std::max(height, 1u)), 0, static_cast<GLsizei>(bytes), pixels);
             g_upload_gl_ms += std::chrono::duration<double, std::milli>(clock::now() - gl_t0).count();
         } else {
-        if (gxm::is_bcn_format(base_format)) {
+        if (!fused && gxm::is_bcn_format(base_format)) {
             const int num_comp = gxm::get_num_components(base_format);
             decoded.resize(size_t(pixels_per_stride) * memory_height * num_comp);
             decompress_compressed_texture(base_format, decoded.data(), pixels, pixels_per_stride, memory_height);
@@ -472,9 +594,9 @@ bool upload_texture(const SceGxmTexture &gxm_texture) {
         const auto gl_t0 = clock::now();
         g_upload_cpu_ms += std::chrono::duration<double, std::milli>(gl_t0 - cpu_t0).count();
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(pixels_per_stride));
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(pixels_per_stride >> half));
         glTexImage2D(upload_target, static_cast<GLint>(mip_index), static_cast<GLint>(glf.internal),
-            static_cast<GLsizei>(std::max(width, 1u)), static_cast<GLsizei>(std::max(height, 1u)), 0,
+            static_cast<GLsizei>(std::max(width >> half, 1u)), static_cast<GLsizei>(std::max(height >> half, 1u)), 0,
             glf.format, glf.type, upload_pixels);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
