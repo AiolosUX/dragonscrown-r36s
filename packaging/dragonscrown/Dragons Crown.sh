@@ -34,6 +34,13 @@ export DCRT_SAVE="$GAMEDIR/save"
 # One mapped vertex buffer ring: faster on Mali, and fences keep it safe.
 export DCRT_RING=unsync
 mkdir -p "$DCRT_SAVE"
+# Settings live in settings.txt next to this port. performance=1 (the
+# default) renders at a lower resolution for more speed; performance=0 is
+# sharper but slower.
+[ -f "$GAMEDIR/settings.txt" ] || printf '# performance=1: lower render resolution, faster (default)\n# performance=0: sharper, slower\nperformance=1\n' > "$GAMEDIR/settings.txt"
+if grep -q '^performance=0' "$GAMEDIR/settings.txt"; then
+  export DCRT_PERFORMANCE=0
+fi
 
 $GPTOKEYB "dcrt" &
 pm_platform_helper "$GAMEDIR/dcrt"

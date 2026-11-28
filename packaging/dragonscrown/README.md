@@ -20,3 +20,10 @@ A is Cross, B is Circle, X is Triangle and Y is Square.
 |Select + Start|Quit|
 
 There is no touch screen, so touch controls are not available.
+
+## Settings
+
+`settings.txt` in the port folder is made on the first launch.
+
+- `performance=1` (default): renders at a lower resolution for more speed.
+- `performance=0`: sharper picture, slower.
