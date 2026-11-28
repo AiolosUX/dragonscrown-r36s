@@ -4,6 +4,7 @@
  */
 #define _GNU_SOURCE
 #include <stdint.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -16,6 +17,60 @@ static int hle_ok(void) { return 0; }
 
 /* ---- controller -------------------------------------------------------- */
 
+/* DCRT_AUTOPRESS=12:cross,20.5:down,25:cross (testing without a person):
+ * presses each button for 0.2 s at that many seconds after the first pad
+ * read. Names: cross circle square triangle start select up down left right
+ * l r. */
+static uint32_t autopress_buttons(uint64_t now_us)
+{
+    static int parsed;
+    static struct { uint64_t at; uint32_t bits; } ev[64];
+    static int nev;
+    static uint64_t t0;
+    if (!parsed) {
+        parsed = 1;
+        t0 = now_us;
+        const char *v = getenv("DCRT_AUTOPRESS");
+        static const struct { const char *name; uint32_t bits; } names[] = {
+            {"cross", 0x4000}, {"circle", 0x2000}, {"square", 0x8000}, {"triangle", 0x1000},
+            {"start", 0x0008}, {"select", 0x0001}, {"up", 0x0010}, {"down", 0x0040},
+            {"left", 0x0080}, {"right", 0x0020}, {"l", 0x0100}, {"r", 0x0200},
+        };
+        while (v && *v && nev < 64) {
+            char *end;
+            double secs = strtod(v, &end);
+            if (end == v || *end != ':')
+                break;
+            const char *nm = end + 1;
+            size_t len = strcspn(nm, ",");
+            for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+                if (strlen(names[i].name) == len && !strncmp(nm, names[i].name, len)) {
+                    ev[nev].at = (uint64_t)(secs * 1e6);
+                    ev[nev].bits = names[i].bits;
+                    nev++;
+                }
+            v = nm + len;
+            if (*v == ',')
+                v++;
+        }
+        if (nev)
+            fprintf(stderr, "[dcrt] input: %d scripted presses\n", nev);
+    }
+    uint32_t b = 0;
+    const uint64_t t = now_us - t0;
+    for (int i = 0; i < nev; i++) {
+        if (t >= ev[i].at && t < ev[i].at + 200000) {
+            b |= ev[i].bits;
+            static int logged[64];
+            if (!logged[i]) {
+                logged[i] = 1;
+                fprintf(stderr, "[dcrt] input: scripted press %#06x at %.1f s\n", ev[i].bits, t / 1e6);
+            }
+        }
+    }
+    return b;
+}
+
 /* SceCtrlData is 0x20 bytes: timeStamp u64, buttons u32, lx ly rx ry. */
 static int hle_sceCtrlReadBufferPositive(int port, uint8_t *pad, int count)
 {
@@ -24,6 +79,7 @@ static int hle_sceCtrlReadBufferPositive(int port, uint8_t *pad, int count)
     uint64_t stamp = (uint64_t)ts.tv_sec * 1000000u + ts.tv_nsec / 1000u;
     VideoPad st;
     video_read_pad(&st);
+    st.buttons |= autopress_buttons(stamp);
     for (int i = 0; i < count; i++) {
         uint8_t *d = pad + 0x20 * i;
         memset(d, 0, 0x20);
