@@ -29,6 +29,8 @@ extern const HleNamed hle_ngs_table[];
 extern const unsigned hle_ngs_count;
 extern const HleNamed hle_ult_table[];
 extern const unsigned hle_ult_count;
+extern const HleNamed hle_audio_table[];
+extern const unsigned hle_audio_count;
 extern const HleNamed hle_gxm_table[];
 extern const unsigned hle_gxm_count;
 extern const HleNamed hle_net_table[];
