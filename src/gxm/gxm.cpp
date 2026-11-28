@@ -513,6 +513,7 @@ struct Surface {
     uint32_t gl_width = 0, gl_height = 0; // the GL picture, see res_scale
     uint32_t format = 0;
     GLuint fbo = 0, texture = 0, depth = 0;
+    uint64_t writes = 0; // draws into it so far, for copies of it to know when they are stale
 };
 
 std::unordered_map<uint32_t, Surface> g_surfaces;
@@ -717,7 +718,7 @@ void bind_texture(GLuint unit, const SceGxmTexture &t, const Surface *current_ta
         // sits in memory. DCRT_SURFACE_VIEW=0 binds the surface as is.
         static const bool views = !std::getenv("DCRT_SURFACE_VIEW") || env_flag("DCRT_SURFACE_VIEW");
         if (views && (tw > s.width || th > s.height) && color_internal_format(s.format) == GL_RGBA8) {
-            struct View { GLuint tex = 0; uint32_t w = 0, h = 0; };
+            struct View { GLuint tex = 0; uint32_t w = 0, h = 0; uint64_t writes = ~0ull; };
             static std::unordered_map<uint64_t, View> view_of;
             const uint32_t vw = std::max<uint32_t>(1, static_cast<uint32_t>(
                 static_cast<uint64_t>(tw) * s.gl_width / s.width));
@@ -738,10 +739,15 @@ void bind_texture(GLuint unit, const SceGxmTexture &t, const Surface *current_ta
                     s.height, tw, th);
             }
             glBindTexture(GL_TEXTURE_2D, v.tex);
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, s.fbo);
-            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, static_cast<GLsizei>(std::min(vw, s.gl_width)),
-                static_cast<GLsizei>(std::min(vh, s.gl_height)));
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, current_target ? current_target->fbo : 0);
+            // Copy again only when the surface was drawn into since.
+            static const bool copy_always = env_flag("DCRT_SURFACE_VIEW_ALWAYS");
+            if (copy_always || v.writes != s.writes) {
+                v.writes = s.writes;
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, s.fbo);
+                glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, static_cast<GLsizei>(std::min(vw, s.gl_width)),
+                    static_cast<GLsizei>(std::min(vh, s.gl_height)));
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, current_target ? current_target->fbo : 0);
+            }
             tex = v.tex;
         }
         glBindTexture(GL_TEXTURE_2D, tex);
@@ -2056,6 +2062,7 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     Surface *target = ctx->target;
     if (!target || !index_count)
         return 0;
+    target->writes++;
 
     VertexProgram &vp = *ctx->vertex_program;
     FragmentProgram &fp = *ctx->fragment_program;
@@ -3111,6 +3118,7 @@ static int hle_sceGxmBeginScene(Context *ctx, uint32_t flags, const RenderTarget
     }
     gl_cache_reset(); // get_surface and the clears below change state
     glBindFramebuffer(GL_FRAMEBUFFER, ctx->target->fbo);
+    ctx->target->writes++;
     g_scene_draws = 0;
     // DCRT_CLEAR_COLOR=1 (debugging): start every scene from a cleared
     // colour buffer instead of loading the surface.
