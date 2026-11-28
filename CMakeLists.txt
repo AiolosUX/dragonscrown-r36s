@@ -24,7 +24,7 @@ target_link_libraries(vita-inspect PRIVATE vitaelf)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|armv7.*|armhf)$")
   add_executable(dcrt src/main.c src/loader.c src/hle.c src/hle_kernel.c
                       src/hle_libc.c src/hle_io.c src/hle_misc.c
-                     src/hle_ngs.c src/hle_ult.c src/hle_audio.c src/hle_net.c src/video.c
+                     src/hle_ngs.c src/hle_ult.c src/hle_audio.c src/hle_pvf.c src/hle_net.c src/video.c
                      src/thunk.S)
   target_compile_options(dcrt PRIVATE -marm)
   # LibAtrac9 (MIT, Alex Barney) decodes the game's ATRAC9 sound.
@@ -37,7 +37,10 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm|armv7.*|armhf)$")
   # needed to build.
   find_path(SDL2_INCLUDE_DIR SDL.h PATH_SUFFIXES SDL2 REQUIRED)
   find_path(GLES2_INCLUDE_DIR GLES2/gl2.h REQUIRED)
-  target_include_directories(dcrt PRIVATE ${SDL2_INCLUDE_DIR} ${GLES2_INCLUDE_DIR})
+  # FreeType is opened with dlopen too; its headers are the same on every
+  # architecture.
+  find_path(FREETYPE_INCLUDE_DIR ft2build.h PATH_SUFFIXES freetype2 REQUIRED)
+  target_include_directories(dcrt PRIVATE ${SDL2_INCLUDE_DIR} ${GLES2_INCLUDE_DIR} ${FREETYPE_INCLUDE_DIR})
   target_link_libraries(dcrt PRIVATE vitaelf gxm_gl Threads::Threads m ${CMAKE_DL_LIBS})
   set_target_properties(dcrt PROPERTIES LINKER_LANGUAGE CXX)
 else()

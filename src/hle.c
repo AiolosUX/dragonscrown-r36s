@@ -57,6 +57,7 @@ void hle_register_all(void)
     register_named(hle_ngs_table, hle_ngs_count);
     register_named(hle_ult_table, hle_ult_count);
     register_named(hle_audio_table, hle_audio_count);
+    register_named(hle_pvf_table, hle_pvf_count);
     register_named(hle_gxm_table, hle_gxm_count);
     register_named(hle_net_table, hle_net_count);
 }
