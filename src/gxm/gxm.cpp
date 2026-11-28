@@ -194,6 +194,8 @@ struct FragmentProgram {
     gxp::TextureInfo textures_used;
     std::unordered_map<uint64_t, GLuint> shaders; // by colour/texture formats
     int fetch_blend = 0; // blends in the shader, done by GL: 1 two-pass, 2 alpha, 3 additive, 4 subtractive
+    int single_unit = -2; // the one texture unit it samples, -1 when not exactly one (-2 not yet known)
+    bool mt_failed = false; // no multi-texture version
 };
 
 // ---- context ---------------------------------------------------------------
@@ -1004,7 +1006,8 @@ std::string ext_fetch_to_blend(std::string src, uint32_t guid, int &rewritten) {
     return src;
 }
 
-GLuint fragment_shader(FragmentProgram &fp, const Context &ctx) {
+std::string multitex_rewrite(const std::string &src, int unit);
+GLuint fragment_shader(FragmentProgram &fp, const Context &ctx, bool multi = false) {
     DcShaderHints hints{};
     hints.framebuffer_fetch = g_fb_fetch;
     hints.color_format = ctx.has_color ? ctx.color.colorFormat : SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR;
@@ -1015,6 +1018,8 @@ GLuint fragment_shader(FragmentProgram &fp, const Context &ctx) {
             key = (key ^ hints.fragment_textures[i] ^ (static_cast<uint64_t>(i) << 40)) * 1099511628211ull;
         }
     }
+    if (multi)
+        key ^= 0x6d756c7469746578ull;
     auto it = fp.shaders.find(key);
     if (it != fp.shaders.end())
         return it->second;
@@ -1055,7 +1060,16 @@ GLuint fragment_shader(FragmentProgram &fp, const Context &ctx) {
         if ((fs_lod || fs_nodiscard || fs_mediump || src.find("gl_LastFragColorARM") != std::string::npos || src.find("dc_main") != std::string::npos) && env_flag("DCRT_SHADER_DUMP"))
             std::fprintf(stderr, "---- rewritten frag_%08x\n%s\n", fp.program->binary_guid, src.c_str());
     }
+    if (multi && !src.empty()) {
+        src = multitex_rewrite(src, fp.single_unit);
+        if (src.empty())
+            GXM_LOG("frag_%08x: no multi-texture version\n", fp.program->binary_guid);
+        else if (env_flag("DCRT_SHADER_DUMP"))
+            std::fprintf(stderr, "---- multi-texture frag_%08x\n%s\n", fp.program->binary_guid, src.c_str());
+    }
     GLuint s = src.empty() ? 0 : compile(GL_FRAGMENT_SHADER, src, "fragment");
+    if (multi && !s)
+        fp.mt_failed = true;
     fp.shaders.emplace(key, s);
     return s;
 }
@@ -1475,8 +1489,108 @@ uint32_t g_brk[BRK_N];
 size_t g_key_seg[16]; // segment ends of the last batch_key
 std::unordered_map<uint64_t, uint32_t> g_brk_pairs; // (reason<<56 | vp<<28 | fp) -> count
 
+// Multi-texture batching: sprite draws with a one-texture fragment shader
+// often alternate between a few textures (about 130 switches a frame in the
+// intro's montage), which broke every batch. Such draws share a batch with
+// up to MT_SLOTS textures, bound to spare units; each vertex carries its
+// texture slot and the fragment shader picks the sampler. DCRT_MULTITEX=0
+// turns it off.
+const bool g_multitex = !std::getenv("DCRT_MULTITEX") || env_flag("DCRT_MULTITEX");
+constexpr int MT_SLOTS = 8;
+constexpr int MT_ID_SHIFT = 10; // dc_id = draw | slot << 10
+
+// The units of the slots: the shader's own unit first, then spare ones.
+void multitex_units(int unit, int out[MT_SLOTS]) {
+    out[0] = unit;
+    int n = 1;
+    for (int u = 8; u < 16 && n < MT_SLOTS; u++)
+        if (u != unit)
+            out[n++] = u;
+    for (int u = 0; u < 8 && n < MT_SLOTS; u++)
+        if (u != unit)
+            out[n++] = u;
+}
+
+// Rewrites a fragment shader's one sampler into MT_SLOTS samplers chosen by
+// the flat dc_tex input. Empty when the shader has an unexpected shape.
+std::string multitex_rewrite(const std::string &src, int unit) {
+    if (unit < 0 || src.find("location = 15)") != std::string::npos)
+        return {};
+    std::smatch m;
+    static const std::regex decl(R"(layout\(binding = (\d+)\) uniform ((?:\w+ )?)(sampler2D) (\w+);)");
+    if (!std::regex_search(src, m, decl) || std::stoi(m[1].str()) != unit)
+        return {};
+    {
+        std::string rest = m.suffix().str();
+        if (std::regex_search(rest, decl)) // more than one sampler
+            return {};
+    }
+    const std::string name = m[4].str(), prec = m[2].str();
+    int units[MT_SLOTS];
+    multitex_units(unit, units);
+    std::string decls;
+    for (int k = 0; k < MT_SLOTS; k++)
+        decls += "layout(binding = " + std::to_string(units[k]) + ") uniform " + prec + "sampler2D " + name + "_"
+            + std::to_string(k) + ";\n";
+    decls += "layout(location = 15) flat in highp int dc_tex;\n";
+    std::string head = m.prefix().str() + decls;
+    std::string body = m.suffix().str();
+    std::string out;
+    size_t at = 0;
+    for (;;) {
+        const size_t n = body.find(name, at);
+        if (n == std::string::npos)
+            break;
+        const size_t after = n + name.size();
+        if (after < body.size() && (std::isalnum(static_cast<unsigned char>(body[after])) || body[after] == '_')) {
+            out += body.substr(at, after - at);
+            at = after;
+            continue;
+        }
+        // The call around it: fn(name, ...).
+        size_t open = n;
+        while (open > 0 && body[open - 1] == ' ')
+            open--;
+        if (open == 0 || body[open - 1] != '(')
+            return {};
+        open--;
+        size_t fs = open;
+        while (fs > 0 && (std::isalnum(static_cast<unsigned char>(body[fs - 1])) || body[fs - 1] == '_'))
+            fs--;
+        if (fs == open || fs < at)
+            return {};
+        int depth = 0;
+        size_t close = std::string::npos;
+        for (size_t i = open; i < body.size(); i++) {
+            if (body[i] == '(')
+                depth++;
+            else if (body[i] == ')' && --depth == 0) {
+                close = i;
+                break;
+            }
+        }
+        if (close == std::string::npos)
+            return {};
+        const std::string fn = body.substr(fs, open - fs), rest = body.substr(after, close - after);
+        std::string sel = "(";
+        for (int k = 0; k < MT_SLOTS; k++) {
+            const std::string call = fn + "(" + name + "_" + std::to_string(k) + rest + ")";
+            sel += k + 1 < MT_SLOTS ? "dc_tex == " + std::to_string(k) + " ? " + call + " : " : call;
+        }
+        sel += ")";
+        out += body.substr(at, fs - at) + sel;
+        at = close + 1;
+    }
+    out += body.substr(at);
+    return head + out;
+}
+
 struct Batch {
     bool open = false;
+    bool mt = false;  // multi-texture batch
+    int mt_unit = 0;  // the fragment shader's own unit
+    int ntex = 0;
+    SceGxmTexture tex[MT_SLOTS] = {};
     std::vector<uint8_t> key;
     VertexProgram *vp = nullptr;
     uint32_t vecs = 0;      // vec4s of vertex uniforms per draw
@@ -1512,13 +1626,15 @@ GLuint vertex_shader_batched(VertexProgram &vp) {
     if (k < 2)
         return 0;
     src = m.prefix().str() + "uniform vertexDataType\n{\n    vec4 buffer0[" + std::to_string(n * k)
-        + "];\n} vertexData;\nlayout(location = 15) in float dc_id;\nint dc_base;" + m.suffix().str();
+        + "];\n} vertexData;\nlayout(location = 15) in float dc_id;\nlayout(location = 15) flat out highp int dc_tex;\nint dc_base;"
+        + m.suffix().str();
     src = std::regex_replace(src, std::regex(R"(vertexData\.buffer0\[)"), "vertexData.buffer0[dc_base + ");
     const size_t main_at = src.find("void main()");
     const size_t brace = main_at == std::string::npos ? main_at : src.find('{', main_at);
     if (brace == std::string::npos)
         return 0;
-    src.insert(brace + 1, "\n    dc_base = int(dc_id + 0.5) * " + std::to_string(n) + ";");
+    src.insert(brace + 1, "\n    int dc_v = int(dc_id + 0.5);\n    dc_tex = dc_v >> " + std::to_string(MT_ID_SHIFT)
+        + ";\n    dc_base = (dc_v & " + std::to_string((1 << MT_ID_SHIFT) - 1) + ") * " + std::to_string(n) + ";");
     vp.batch_shader = compile(GL_VERTEX_SHADER, src, "batched vertex");
     if (vp.batch_shader) {
         vp.batch_failed = false;
@@ -1546,7 +1662,7 @@ bool batchable(const VertexProgram &vp, SceGxmPrimitiveType prim) {
 }
 
 // Everything that must be equal for two draws to share a GL draw.
-void batch_key(const Context *ctx, const FragmentProgram &fp, SceGxmPrimitiveType prim, std::vector<uint8_t> &key) {
+void batch_key(const Context *ctx, const FragmentProgram &fp, SceGxmPrimitiveType prim, bool mt, std::vector<uint8_t> &key) {
     key.clear();
     auto add = [&](const void *p, size_t n) {
         const uint8_t *b = static_cast<const uint8_t *>(p);
@@ -1567,9 +1683,15 @@ void batch_key(const Context *ctx, const FragmentProgram &fp, SceGxmPrimitiveTyp
     g_key_seg[3] = key.size(); // BRK_SURF
     add(&prim, sizeof prim);
     g_key_seg[4] = key.size(); // BRK_PRIM
-    for (int i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; i++)
-        if (fp.textures_used[i])
-            add(&ctx->textures[i], sizeof ctx->textures[i]);
+    if (mt) {
+        // Any texture of the same format (the shader depends on it).
+        const uint32_t f = static_cast<uint32_t>(gxm::get_format(ctx->textures[fp.single_unit])) | 0x80000000u;
+        add(&f, sizeof f);
+    } else {
+        for (int i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; i++)
+            if (fp.textures_used[i])
+                add(&ctx->textures[i], sizeof ctx->textures[i]);
+    }
     g_key_seg[5] = key.size(); // BRK_TEX
     const uint32_t def = SCE_GXM_DEFAULT_UNIFORM_BUFFER_CONTAINER_INDEX;
     if (ctx->fragment_default && fp.uniforms.offsets[def] != static_cast<uint32_t>(-1))
@@ -1584,7 +1706,7 @@ void batch_key(const Context *ctx, const FragmentProgram &fp, SceGxmPrimitiveTyp
 
 // Adds one draw's uniforms, vertices and indices to the open batch.
 void batch_append(const Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format, const void *indices,
-    uint32_t index_count) {
+    uint32_t index_count, int slot = 0) {
     Batch &b = g_batch;
     const VertexProgram &vp = *b.vp;
     const bool u16 = index_format == SCE_GXM_INDEX_FORMAT_U16;
@@ -1621,7 +1743,7 @@ void batch_append(const Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexForma
         st.resize(std::max(at + std::max(need[i], static_cast<size_t>(vc) * stride), st.size()), 0);
         std::memcpy(st.data() + at, ctx->stream_data[i], need[i]);
     }
-    b.ids.insert(b.ids.end(), vc, static_cast<float>(id));
+    b.ids.insert(b.ids.end(), vc, static_cast<float>(id | (static_cast<uint32_t>(slot) << MT_ID_SHIFT)));
     if (prim == SCE_GXM_PRIMITIVE_TRIANGLE_FAN) {
         for (uint32_t k = 1; k + 1 < index_count; k++) {
             b.indices.push_back(base + idx(0));
@@ -1706,14 +1828,50 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     FragmentProgram &fp = *ctx->fragment_program;
     bool batch_ok = batchable(vp, prim);
     static std::vector<uint8_t> key;
+    if (fp.single_unit == -2) {
+        int n = 0, u = -1;
+        for (int i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; i++)
+            if (fp.textures_used[i]) {
+                n++;
+                u = i;
+            }
+        fp.single_unit = n == 1 ? u : -1;
+    }
+    bool mt = batch_ok && g_multitex && fp.single_unit >= 0 && !fp.mt_failed;
+    if (mt && !vertex_shader_batched(vp))
+        mt = false;
+    if (mt && !fragment_shader(fp, *ctx, true))
+        mt = false;
     if (batch_ok) {
-        batch_key(ctx, fp, prim, key);
+        batch_key(ctx, fp, prim, mt, key);
         Batch &b = g_batch;
         if (b.open && b.vp == &vp && b.draws < b.max_draws && b.vertices + index_count < (1u << 20) && key == b.key) {
-            ProfTimer pt(PROF_BATCH);
-            batch_append(ctx, prim, index_format, indices, index_count);
-            g_draws++;
-            return 0;
+            int slot = 0;
+            bool fits = true;
+            if (b.mt) {
+                const SceGxmTexture &t = ctx->textures[b.mt_unit];
+                slot = -1;
+                for (int k = 0; k < b.ntex; k++)
+                    if (!std::memcmp(&b.tex[k], &t, sizeof t)) {
+                        slot = k;
+                        break;
+                    }
+                if (slot < 0 && b.ntex < MT_SLOTS) {
+                    int units[MT_SLOTS];
+                    multitex_units(b.mt_unit, units);
+                    ProfTimer pt(PROF_TEX_BIND);
+                    bind_texture(static_cast<GLuint>(units[b.ntex]), t, target);
+                    b.tex[b.ntex] = t;
+                    slot = b.ntex++;
+                }
+                fits = slot >= 0;
+            }
+            if (fits) {
+                ProfTimer pt(PROF_BATCH);
+                batch_append(ctx, prim, index_format, indices, index_count, slot);
+                g_draws++;
+                return 0;
+            }
         }
         if (g_trace) {
             int r = BRK_NONE_OPEN;
@@ -1721,6 +1879,8 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
                 r = BRK_VP;
             else if (b.open && (b.draws >= b.max_draws || b.vertices + index_count >= (1u << 20)))
                 r = BRK_FULL;
+            else if (b.open && b.mt && key == b.key)
+                r = BRK_TEX; // more textures than slots
             else if (b.open) {
                 r = BRK_STREAMS;
                 size_t from = 0;
@@ -1749,7 +1909,9 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
         batch_ok = false;
         vs = vertex_shader(vp);
     }
-    GLuint fs = fragment_shader(fp, *ctx);
+    if (!batch_ok)
+        mt = false;
+    GLuint fs = fragment_shader(fp, *ctx, mt);
     // DCRT_SIMPLE_FS=1|2 / DCRT_SIMPLE_VS=1 (debugging): draw the textured
     // draws with minimal hand-written shaders, to tell a fault in the
     // translated shaders apart from one in the draw's data or state.
@@ -1980,6 +2142,13 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
         Batch &b = g_batch;
         b.open = true;
         b.key = key;
+        b.mt = mt;
+        b.ntex = 0;
+        if (mt) {
+            b.mt_unit = fp.single_unit;
+            b.tex[0] = ctx->textures[fp.single_unit];
+            b.ntex = 1;
+        }
         b.vp = &vp;
         b.vecs = vp.batch_vecs;
         b.max_draws = vp.batch_max;
