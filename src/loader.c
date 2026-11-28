@@ -132,7 +132,7 @@ static void *hle_stats_thread(void *arg)
 
 /* DCRT_TRACE_LAST=1 (or any tracing): remember the last 32 import calls
  * so a crash report can list them. */
-#define RECENT_CALLS 32
+#define RECENT_CALLS 1024
 static struct { uint32_t index, r[4], lr, tid; } g_recent[RECENT_CALLS];
 static unsigned g_recent_at;
 
@@ -143,7 +143,17 @@ void dc_dump_recent_calls(void)
     unsigned end = __atomic_load_n(&g_recent_at, __ATOMIC_RELAXED);
     unsigned start = end > RECENT_CALLS ? end - RECENT_CALLS : 0;
     char buf[256];
-    for (unsigned k = start; k < end; k++) {
+    /* The crashing thread's last 60 calls, then the last 8 of any thread. */
+    const uint32_t me = (uint32_t)syscall(SYS_gettid);
+    unsigned mine = 0, from = start;
+    for (unsigned k = end; k-- > start;)
+        if (g_recent[k % RECENT_CALLS].tid == me && ++mine == 60) {
+            from = k;
+            break;
+        }
+    for (unsigned k = from; k < end; k++) {
+        if (g_recent[k % RECENT_CALLS].tid != me && k + 8 < end)
+            continue;
         const ImportInfo *ii = &g_imports[g_recent[k % RECENT_CALLS].index];
         int n = snprintf(buf, sizeof(buf), "[dcrt] recent call %u: %s::%s r0=%#x r1=%#x r2=%#x r3=%#x lr=%#x tid %u\n",
                          k, ii->library, ii->name ? ii->name : "?", g_recent[k % RECENT_CALLS].r[0],
