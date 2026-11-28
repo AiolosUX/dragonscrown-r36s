@@ -253,7 +253,8 @@ bool g_fb_blend; // no usable fetch: in-shader blends become GL blending (ext_fe
 
 // Time spent per frame-report period, in ns, shown with DCRT_TRACE_GXM=1.
 enum { PROF_DRAW, PROF_TEX_HASH, PROF_TEX_UPLOAD, PROF_SHADER, PROF_END_SCENE, PROF_PRESENT, PROF_TEX_BIND, PROF_GL_DRAW,
-    PROF_PROGRAM, PROF_UNIFORMS, PROF_STATE, PROF_ATTRIBS, PROF_BATCH, PROF_COUNT };
+    PROF_PROGRAM, PROF_UNIFORMS, PROF_STATE, PROF_ATTRIBS, PROF_BATCH,
+    PROF_F_PACK, PROF_F_UPLOAD, PROF_F_SETUP, PROF_F_DRAW, PROF_U_PACK, PROF_U_DRAW, PROF_KEY, PROF_COUNT };
 uint64_t g_prof[PROF_COUNT];
 struct ProfTimer {
     int slot;
@@ -2012,6 +2013,7 @@ void batch_flush() {
     b.open = false;
     if (b.draws && !b.indices.empty()) {
         ProfTimer pt(PROF_GL_DRAW);
+        auto tm = std::chrono::steady_clock::now();
         pack_upload(); // the first draw's fragment uniforms
         std::vector<uint8_t> &blob = g_batch_blob;
         blob.clear();
@@ -2033,17 +2035,21 @@ void batch_flush() {
                 s_at[i] = put(b.streams[i].data(), b.streams[i].size(), 16);
         const size_t id_at = put(b.ids.data(), b.ids.size() * 4, 16);
         const size_t i_at = put(b.indices.data(), b.indices.size() * 4, 16);
+        prof_mark(PROF_F_PACK, tm);
         const GLuint buf = g_vertex_ring.take_buffer();
         glBindBuffer(GL_ARRAY_BUFFER, buf);
         glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(blob.size()), blob.data(), GL_STREAM_DRAW);
         g_vertex_ring.retire(buf);
+        prof_mark(PROF_F_UPLOAD, tm);
         for (size_t i = 0; i < SCE_GXM_MAX_VERTEX_STREAMS; i++)
             s_buf[i] = buf;
         glBindBufferRange(GL_UNIFORM_BUFFER, 0, buf, static_cast<GLintptr>(u_at), static_cast<GLsizeiptr>(u_size));
         bind_vertex_attributes(*b.vp, b.has_stream, s_buf, s_at, buf, id_at);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buf);
+        prof_mark(PROF_F_SETUP, tm);
         glDrawElements(GL_TRIANGLES, static_cast<GLsizei>(b.indices.size()), GL_UNSIGNED_INT,
             reinterpret_cast<const void *>(i_at));
+        prof_mark(PROF_F_DRAW, tm);
         g_batched_draws += b.draws;
         g_batch_flushes++;
     }
@@ -2089,7 +2095,10 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     if (mt && !fragment_shader(fp, *ctx, true))
         mt = false;
     if (batch_ok) {
-        batch_key(ctx, fp, prim, mt, key);
+        {
+            ProfTimer pk(PROF_KEY);
+            batch_key(ctx, fp, prim, mt, key);
+        }
         Batch &b = g_batch;
         if (b.open && b.vp == &vp && b.draws < b.max_draws && b.vertices + index_count < (1u << 20) && key == b.key) {
             int slot = 0;
@@ -2597,9 +2606,12 @@ int draw(Context *ctx, SceGxmPrimitiveType prim, SceGxmIndexFormat index_format,
     }
     {
         ProfTimer pt(PROF_GL_DRAW);
+        auto tm = std::chrono::steady_clock::now();
         pack_upload();
+        prof_mark(PROF_U_PACK, tm);
         glDrawElements(mode, static_cast<GLsizei>(count), index_size == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT,
             reinterpret_cast<const void *>(index_at));
+        prof_mark(PROF_U_DRAW, tm);
     }
 
     if (rect_probe) {
@@ -3341,6 +3353,11 @@ static int hle_sceGxmDisplayQueueAddEntry(void *old_buffer, void *new_buffer, co
                 g_prof[PROF_TEX_UPLOAD] * f, g_prof[PROF_SHADER] * f, g_prof[PROF_GL_DRAW] * f,
                 g_prof[PROF_PROGRAM] * f, g_prof[PROF_UNIFORMS] * f, g_prof[PROF_STATE] * f, g_prof[PROF_ATTRIBS] * f,
                 g_prof[PROF_BATCH] * f, g_prof[PROF_END_SCENE] * f, g_prof[PROF_PRESENT] * f, frame_ms - gl);
+        }
+            GXM_LOG("frame %u draw detail: batch flush pack %.1f, buffer upload %.1f, setup %.1f, glDrawElements %.1f;"
+                    " single draws uniforms %.1f, glDrawElements %.1f; batch keys %.1f ms/frame\n",
+                g_frame, g_prof[PROF_F_PACK] * f, g_prof[PROF_F_UPLOAD] * f, g_prof[PROF_F_SETUP] * f,
+                g_prof[PROF_F_DRAW] * f, g_prof[PROF_U_PACK] * f, g_prof[PROF_U_DRAW] * f, g_prof[PROF_KEY] * f);
         }
         std::memset(g_prof, 0, sizeof g_prof);
         g_scenes = g_draws = 0;
